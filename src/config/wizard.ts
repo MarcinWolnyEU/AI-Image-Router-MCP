@@ -5,7 +5,7 @@
  *
  * Guides the user through gateway + token + per-tool model/option selection,
  * pulling live model lists and highlighting Artificial Analysis leaderboard
- * top-10 matches. Persists config.json plus a diagnostics block recording any
+ * top-3 matches. Persists config.json plus a diagnostics block recording any
  * errors/missing entries hit while pulling data.
  *
  * This file is the entry point and the top-level sequence; the sections live in

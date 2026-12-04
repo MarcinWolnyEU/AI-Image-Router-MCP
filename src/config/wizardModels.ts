@@ -39,7 +39,7 @@ const LEADERBOARD_FOR: Record<ModelToolKey, LeaderboardKind> = {
 };
 
 /**
- * Build prompts choices from models, marking leaderboard top-10 hits and
+ * Build prompts choices from models, marking leaderboard top-3 hits and
  * floating any ranked model to the top (best rank first) so it's always visible
  * (the gateway returns models newest-first, which otherwise buries them).
  * Non-ranked models keep the gateway's original (date) order beneath.

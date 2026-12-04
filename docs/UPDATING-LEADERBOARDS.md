@@ -1,7 +1,7 @@
 # Updating the leaderboard highlight lists
 
 The config wizard highlights "best as of `<date>`" models by matching the models a
-gateway's API returns against three curated top-10 lists stored in
+gateway's API returns against three curated top-3 lists stored in
 `data/leaderboards/`:
 
 | File | Source page |
@@ -10,7 +10,7 @@ gateway's API returns against three curated top-10 lists stored in
 | `data/leaderboards/image-to-video.json` | <https://artificialanalysis.ai/video/leaderboard/image-to-video> |
 | `data/leaderboards/text-to-video.json`  | <https://artificialanalysis.ai/video/leaderboard/text-to-video> |
 
-These lists were last captured **2026-10-14**.
+These lists were last captured **2026-12-04**.
 
 ## When to update
 
@@ -31,8 +31,8 @@ A quarterly refresh is usually plenty.
      "No Audio" view whose ordering differs; keep using "With Audio" unless you
      deliberately change the convention, and update the `metric` field if so.)
 
-3. **Take the top 10 rows.** For each, record:
-   - `rank` (1–10)
+3. **Take the top 3 rows.** (The wizard shows only the top 3: keep each file at exactly 3 entries; `tests/leaderboards.test.ts` checks it.) For each, record:
+   - `rank` (1–3)
    - `name`: exactly as shown (e.g. `"GPT Image 2 (high)"`)
    - `creator`: the "Creator" column (e.g. `"OpenAI"`)
    - `elo`: the Elo column as an integer
@@ -56,6 +56,10 @@ A quarterly refresh is usually plenty.
        actual id slug as an alias (here: `"gpt-5.4-image-2"`). If a clearly-top
        model shows in the wizard's "not offered" note but you know the gateway
        has it, this id-vs-name mismatch is the usual cause.
+     - fal ids end in a **task segment** (`alibaba/wan-3.0/text-to-video`,
+       `openai/gpt-image-2.6/sunburst/text-to-image`), so the bare slug never
+       suffix-matches them. Add the fal form from the model's variant segment on,
+       task included (`"wan-3.0/text-to-video"`), and only for this board's task.
 
 4. **Update the file header**:
    - `captured` → today's date (`YYYY-MM-DD`)
@@ -74,7 +78,7 @@ name and normalise away separators (`-_/ .`). An alias matches when the
 candidate **equals it or ends with it** (suffix-anchored). A match prints, e.g.:
 
 ```
-google/gemini-3.1-flash-image   ⭐ 7th best text-to-image as of 2026-10-14 (Nano Banana 2 (Gemini 3.1 Flash Image))
+openai/gpt-image-2.6-flare   ⭐ 3rd best text-to-image as of 2026-12-04 (GPT Image 2.6 Flare (max))
 ```
 
 Why suffix-anchored: a provider/namespace **prefix** (`bytedance/…`) is always
@@ -100,7 +104,7 @@ Consequences when writing aliases:
   "title": "Text to Image",
   "source": "https://artificialanalysis.ai/...",
   "metric": "…Elo (with-audio view, …)",
-  "captured": "2026-10-14",                  // YYYY-MM-DD — drives the wizard hint date
+  "captured": "2026-12-04",                  // YYYY-MM-DD — drives the wizard hint date
   "note": "…",
   "models": [
     {

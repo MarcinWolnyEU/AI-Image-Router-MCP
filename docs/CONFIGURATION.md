@@ -17,7 +17,7 @@ Run it with `npx -p ai-image-router-mcp ai-image-router-mcp-configure` (or `npm 
 
 1. **Gateway**: OpenRouter, Mistral, Eden AI or fal.ai.
 2. **Token source**: it detects a default token file in the data directory, or you can paste the token or name an environment variable.
-3. **Image model**, pulled live from the gateway API. Models that appear in the Artificial Analysis leaderboard top 10 are marked `⭐ #N` and floated to the top, best rank first. Ranked models the gateway does not offer cannot be selected, so the wizard prints a note listing them. See [UPDATING-LEADERBOARDS.md](UPDATING-LEADERBOARDS.md) for how those lists are refreshed.
+3. **Image model**, pulled live from the gateway API. Models that appear in the Artificial Analysis leaderboard top 3 are marked `⭐ #N` and floated to the top, best rank first. Ranked models the gateway does not offer cannot be selected, so the wizard prints a note listing them. See [UPDATING-LEADERBOARDS.md](UPDATING-LEADERBOARDS.md) for how those lists are refreshed.
 4. **Default aspect ratio**, from the API or from a curated preset list with explanations (default `4:3`).
 5. **Default resolution**, from the API, defaulting to the highest. The question is skipped for a model with no resolution parameter.
 6. **Sync or async** for each generation type, right after the model is chosen. Async (the default) returns a `job_id` to poll. Sync blocks until the result is ready. A per-call `wait: true` or `wait: false` overrides it.

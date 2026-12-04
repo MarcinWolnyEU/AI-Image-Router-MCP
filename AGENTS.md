@@ -35,7 +35,7 @@ Dev harnesses live in `scripts/` (catalog: `scripts/CLAUDE.md`).
 | Version or package name | `package.json` + `server.json` (version appears twice); `tests/manifests.test.ts` checks they agree |
 | Leaderboard refresh (~quarterly) | `data/leaderboards/*.json` per `docs/UPDATING-LEADERBOARDS.md` (JS-rendered pages: use a browser); bump each `captured` |
 
-`data/leaderboards/*.json` is the top-10 the wizard flags as "Nth best as of `<date>`";
+`data/leaderboards/*.json` is the top-3 the wizard flags as "Nth best as of `<date>`";
 `data/aspect-ratios.json` is the wizard's fallback preset list when a gateway advertises none.
 
 ## Layout (the non-obvious parts)
