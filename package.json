@@ -1,7 +1,7 @@
 {
   "name": "ai-image-router-mcp",
   "mcpName": "io.github.MarcinWolnyEU/ai-image-router-mcp",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "MCP server for images and short video: generation across OpenRouter, Mistral, Eden AI and fal.ai, plus local background removal, GIF assembly, ICO/icon sets, cropping and conversion.",
   "type": "module",
   "engines": {

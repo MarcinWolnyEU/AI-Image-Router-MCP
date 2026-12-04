@@ -12,7 +12,7 @@ import { registerLifecycleTools } from './tools/lifecycle.js';
 import { refreshOnReload } from './tools/reloadable.js';
 
 export const SERVER_NAME = 'ai-image-router-mcp';
-export const SERVER_VERSION = '1.0.0';
+export const SERVER_VERSION = '1.1.0';
 
 /**
  * Build a fully-wired MCP server. A fresh instance is created per stdio process
