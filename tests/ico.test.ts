@@ -18,6 +18,9 @@ import type { ImageGenParams, ImageGenResult } from '../src/gateways/types.js';
 import { icoLayers, type IcoLayer } from './helpers/ico.js';
 import { linkOf as link, linksOf, makeFakeGateway, startMcpHarness, textOf, uriToPath, type McpHarness } from './helpers/mcp.js';
 
+// This suite serves images from 127.0.0.1, which caller URLs may not reach by default.
+process.env['AIR_ALLOW_PRIVATE_URLS'] = '1';
+
 const PNG_1PX = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64');
 
 /** A square SVG logo at `size`, transparent corners / opaque centre. */

@@ -17,6 +17,7 @@ import type {
   VideoGenResult,
   VideoKind,
 } from './types.js';
+import { mergeProviderOptions } from './providerOptions.js';
 
 const BASE = 'https://api.edenai.run';
 
@@ -229,7 +230,11 @@ function buildEdenImageBody(params: ImageGenParams, fullModel: string): Record<s
   if (params.n != null) input['num_images'] = params.n;
   const body: Record<string, unknown> = { model: fullModel, input };
   // Provider-specific knobs (aspect_ratio, width/height, quality, style, …) pass through here.
-  if (params.extra) body['provider_params'] = params.extra;
+  if (params.extra) {
+    const providerParams: Record<string, unknown> = {};
+    mergeProviderOptions(providerParams, params.extra, ['model', 'text', 'n', 'num_images']);
+    body['provider_params'] = providerParams;
+  }
   return body;
 }
 
@@ -285,7 +290,7 @@ export function buildEdenVideoBody(params: VideoGenParams, provider: string, mod
   if (params.resolution) body['resolution'] = params.resolution;
   if (params.fps != null) body['fps'] = params.fps;
   Object.assign(body, edenVideoReferenceFields(params.references));
-  if (params.extra) Object.assign(body, params.extra);
+  if (params.extra) mergeProviderOptions(body, params.extra, ['providers', 'model', 'text', 'first_frame_image', 'last_frame_image', 'subject_reference']);
   return body;
 }
 

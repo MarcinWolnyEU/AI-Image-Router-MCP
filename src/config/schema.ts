@@ -47,6 +47,8 @@ const imageObject = z.object({
   edenProvider: z.string().nullable().default(null),
   defaultAspectRatio: z.string().nullable().default(null),
   defaultResolution: z.string().nullable().default(null),
+  /** Quality/effort level sent when a call gives none (only where the model advertises it). */
+  defaultQuality: z.string().nullable().default(null),
   supportedAspectRatios: z.array(z.string()).nullable().default(null),
   supportedResolutions: z.array(z.string()).nullable().default(null),
   /** Run generation as an async background job (submit → poll by `job_id`) by default. */

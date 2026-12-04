@@ -19,6 +19,9 @@ import sharp from 'sharp';
 import { decodeRawBase64, resolveImageInput, resolveMediaInput, resolveReferenceImages } from '../src/util/inputs.js';
 import { readFileHead, saveDownloadCopy, saveFileGroup, sanitizeFilename } from '../src/util/files.js';
 
+// This suite serves images from 127.0.0.1, which caller URLs may not reach by default.
+process.env['AIR_ALLOW_PRIVATE_URLS'] = '1';
+
 // A real 1×1 PNG (valid header → detected as image/png).
 const PNG_1x1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',

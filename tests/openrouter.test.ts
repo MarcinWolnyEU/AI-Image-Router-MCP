@@ -91,7 +91,7 @@ describe('parseImageModelEndpoints', () => {
 
 describe('buildOpenRouterImageBody', () => {
   it('drops a resolution tier the model has no parameter for, with a note (full-size output kept)', () => {
-    const r = buildOpenRouterImageBody(base({ aspectRatio: '1:1', resolution: '512' }), caps);
+    const r = buildOpenRouterImageBody(base({ aspectRatio: '1:1', resolution: '512', fromConfig: { resolution: true } }), caps);
     assert.equal(r.body['resolution'], undefined);
     assert.equal(r.body['aspect_ratio'], '1:1');
     assert.equal(r.warnings.length, 1);
@@ -272,7 +272,7 @@ describe('OpenRouterGateway.generateImage over a stubbed fetch', () => {
   it('sends quality + background, drops the tier, reports the note and cost; sync accessors answer from the cache', async () => {
     responder = () => ok();
     const g = gw();
-    const res = await g.generateImage(base({ aspectRatio: '1:1', resolution: '512', quality: 'low', background: '#ffffff' }));
+    const res = await g.generateImage(base({ aspectRatio: '1:1', resolution: '512', fromConfig: { resolution: true }, quality: 'low', background: '#ffffff' }));
     assert.equal(requests.length, 1);
     assert.equal(requests[0]!.url, 'https://openrouter.ai/api/v1/images');
     assert.deepEqual(requests[0]!.body, { model: MODEL, prompt: 'an orange circle', aspect_ratio: '1:1', quality: 'low', background: 'opaque' });
@@ -323,7 +323,7 @@ describe('OpenRouterGateway.generateImage over a stubbed fetch', () => {
     assert.equal(requests[1]!.body!['size'], undefined);
     assert.equal(requests[1]!.body!['aspect_ratio'], '1:1');
     assert.equal(res.images.length, 1);
-    assert.ok(res.warnings!.some((w) => /Exact size 256x256 was rejected.*minimum pixel budget.*native size/.test(w)));
+    assert.ok(res.warnings!.some((w) => /Exact size 256x256 was rejected.*minimum pixel budget/.test(w)));
   });
 
   it('a rejected exact size keeps the requested SHAPE (nearest supported ratio), not the configured default', async () => {
@@ -333,7 +333,7 @@ describe('OpenRouterGateway.generateImage over a stubbed fetch', () => {
     const res = await gw().generateImage(base({ width: 640, height: 384, aspectRatio: '1:1' }));
     assert.equal(requests.length, 2);
     assert.equal(requests[1]!.body!['aspect_ratio'], '16:9', '640/384 ≈ 1.67 is nearest 16:9 — the old retry rendered a 1:1 square');
-    assert.ok(res.warnings!.some((w) => /aspect ratio 16:9, the supported shape nearest to the requested 640x384/.test(w)));
+    assert.ok(res.warnings!.some((w) => /aspect ratio 16:9, the closest the model offers to the requested 640x384/.test(w)));
   });
 
   it('a 402 surfaces as an explained OpenRouterApiError and diagnoseFailure carries its hints', async () => {

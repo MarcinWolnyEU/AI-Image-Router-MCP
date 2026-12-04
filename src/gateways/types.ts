@@ -30,6 +30,11 @@ export interface OptionList {
   source: 'api' | 'fallback';
 }
 
+/** The API itself says the model has no such parameter (distinct from "unknown"). */
+export function lacksParameter(list: OptionList | null | undefined): boolean {
+  return !!list && list.source === 'api' && list.values.length === 0;
+}
+
 export interface ImageGenParams {
   prompt: string;
   model: string;
@@ -46,6 +51,17 @@ export interface ImageGenParams {
    * against the model's advertised enum before the request.
    */
   quality?: string | null;
+  /**
+   * The configured default quality, apart from `quality` because the two fail differently: a
+   * caller's value the model cannot take is refused, a default is dropped with a note. Only the
+   * gateway knows which, after it has the model's record.
+   */
+  defaultQuality?: string | null;
+  /**
+   * Which of `aspectRatio` / `resolution` the caller did NOT choose (configured default or derived).
+   * One the model cannot take is dropped with a note; a caller's own is refused.
+   */
+  fromConfig?: { aspectRatio?: boolean; resolution?: boolean };
   negativePrompt?: string | null;
   /** Sampling controls, for gateways whose image generation is driven by an LLM. */
   temperature?: number | null;
@@ -127,6 +143,9 @@ export interface ReferenceSemantics {
   /** Which supported modes are prompt-steered rather than native. */
   steered?: ReferenceMode[];
   note?: string;
+  /** Reference count limits, when the model publishes them. `min` > 0 means references are required. */
+  min?: number;
+  max?: number;
 }
 
 export interface ReferenceImage {
@@ -192,7 +211,10 @@ export interface Gateway {
   readonly capabilities: GatewayCapabilities;
   listImageModels(signal?: AbortSignal): Promise<ListModelsResult>;
   listVideoModels?(kind: VideoKind, signal?: AbortSignal): Promise<ListModelsResult>;
-  /** Supported image aspect ratios, or null to fall back to the curated list. */
+  /**
+   * Supported image aspect ratios, or null to fall back to the curated list.
+   * `{ values: [], source: 'api' }` means the model has no aspect-ratio parameter.
+   */
   imageAspectRatios?(model: string): OptionList | null;
   /**
    * Supported image resolutions/sizes, or null to prompt for a custom value.
@@ -200,12 +222,21 @@ export interface Gateway {
    * NO resolution parameter (so don't offer one at all).
    */
   imageResolutions?(model: string): OptionList | null;
-  /** Quality/effort levels the model accepts (OpenRouter `quality`), or null when it has no such knob. */
+  /**
+   * Quality/effort levels the model accepts (OpenRouter `quality`). `{ values: [], source: 'api' }` =
+   * it has no such knob; null = not known (yet).
+   */
   imageQualityLevels?(model: string): OptionList | null;
   /** How many images one call may request (`n`), or null when the model takes no count. */
   imageCountRange?(model: string): { min: number; max: number } | null;
+  /** False when the model is known to render at one fixed size and shape (width/height cannot be honoured). */
+  imageSizeControl?(model: string): boolean;
+  /** Set by the runtime: called when a model's capabilities become known, so tool schemas can follow. */
+  onCapabilitiesLoaded?: () => void;
   /** Native background modes the model accepts (`auto|transparent|opaque` subset), or null when unknown / no such field. */
   imageBackgroundModes?(model: string): OptionList | null;
+  /** List price of one render ("$0.03/image"), narrowed by the choice; null when unknown. */
+  imagePriceLabel?(model: string, selection?: { resolution?: string | null; quality?: string | null }): string | null;
   /**
    * Optional async warm-up, called once by the runtime after the gateway is
    * created (and by the wizard after model selection): fetch per-model
@@ -213,7 +244,7 @@ export interface Gateway {
    * best-effort, never throw, never block for long. With `cache`, a persisted answer
    * is used at once (no network on a warm start) and refreshed in the background.
    */
-  prepare?(ctx: { imageModel?: string | null; cache?: CapabilityCache }): Promise<void>;
+  prepare?(ctx: { imageModel?: string | null; cache?: CapabilityCache; fresh?: boolean }): Promise<void>;
   /**
    * What reference images MEAN for this model (subject conditioning vs style
    * transfer), or null when the model has no conditioning input at all. The tool

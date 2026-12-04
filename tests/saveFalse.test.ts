@@ -11,6 +11,9 @@ import { readdirSync } from 'node:fs';
 import sharp from 'sharp';
 import { makeFakeGateway, startMcpHarness, textOf, type McpHarness } from './helpers/mcp.js';
 
+// This suite serves images from 127.0.0.1, which caller URLs may not reach by default.
+process.env['AIR_ALLOW_PRIVATE_URLS'] = '1';
+
 let h: McpHarness;
 let outDir: string;
 let http: Server;

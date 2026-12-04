@@ -19,29 +19,40 @@ export interface CapabilityCache {
  * Capability cache persisted as one JSON file (`.cache/capabilities.json` in the project).
  * It exists so a server start does not wait on the network: stdio clients spawn a fresh
  * process per session, Vibe CLI per TOOL CALL, and each used to block in the OpenRouter
- * capability lookup (up to 12 s on a slow API). Read once, synchronously, at construction;
+ * capability lookup (up to 12 s on a slow API). Read synchronously;
  * writes are atomic (temp file + rename) and best-effort, a cache that can't be read or
  * written just behaves as empty.
  */
 export class FileCapabilityCache implements CapabilityCache {
-  private readonly entries: Record<string, CacheEntry>;
   private pending: Promise<void> = Promise.resolve();
+  private readonly entries: Record<string, CacheEntry> = {};
 
   constructor(
     private readonly path: string,
     private readonly now: () => number = Date.now,
   ) {
-    let entries: Record<string, CacheEntry> = {};
+    this.adoptNewer();
+  }
+
+  /**
+   * Take over entries the file has that are newer than ours: the server and the wizard share it,
+   * and neither may answer from (or write back) a copy the other has since replaced.
+   */
+  private adoptNewer(): void {
     try {
-      const parsed = JSON.parse(readFileSync(path, 'utf8')) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) entries = parsed as Record<string, CacheEntry>;
+      const parsed = JSON.parse(readFileSync(this.path, 'utf8')) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+      for (const [key, entry] of Object.entries(parsed as Record<string, CacheEntry>)) {
+        const ours = this.entries[key];
+        if (!ours || entry?.at > ours.at) this.entries[key] = entry;
+      }
     } catch {
-      /* missing or corrupt → empty */
+      /* missing or corrupt → keep what we have */
     }
-    this.entries = entries;
   }
 
   get(key: string, maxAgeMs: number): (CacheEntry & { ageMs: number }) | undefined {
+    this.adoptNewer();
     const e = this.entries[key];
     if (!e || typeof e.at !== 'number') return undefined;
     const ageMs = this.now() - e.at;
@@ -49,6 +60,7 @@ export class FileCapabilityCache implements CapabilityCache {
   }
 
   set(key: string, value: unknown): void {
+    this.adoptNewer();
     this.entries[key] = { at: this.now(), value };
     const snapshot = JSON.stringify(this.entries, null, 2);
     const tmp = `${this.path}.tmp-${process.pid}`;

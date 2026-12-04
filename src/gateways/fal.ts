@@ -21,6 +21,7 @@ import type {
   VideoGenResult,
   VideoKind,
 } from './types.js';
+import { mergeProviderOptions } from './providerOptions.js';
 
 // fal exposes one async queue per model endpoint. Submit → poll status → fetch
 // result. The queue handles cold starts and load far better than the synchronous
@@ -573,7 +574,7 @@ function buildFalVideoInput(params: VideoGenParams): { core: Record<string, unkn
     core['image_url'] = referenceToUrl(first);
   }
   const optional = isCosmos(params.model) ? cosmosVideoTuning(params) : genericVideoTuning(params);
-  if (params.extra) Object.assign(optional, params.extra);
+  if (params.extra) mergeProviderOptions(optional, params.extra, ['prompt', 'image_url', 'num_videos']);
   return { core, optional };
 }
 
@@ -634,8 +635,19 @@ export function buildFalImageInput(params: ImageGenParams, opts: { relaxSafety?:
 
   // Escape hatch, anything the model supports but we don't surface (creativity,
   // styles, moodboards, image_size override, seed, …).
-  if (params.extra) Object.assign(input, params.extra);
+  if (params.extra) mergeFalImageOptions(input, params.extra);
   return input;
+}
+
+/** fal has no count parameter of its own, so `num_images` stays available, within a bound. */
+const FAL_MAX_IMAGES = 4;
+
+function mergeFalImageOptions(input: Record<string, unknown>, extra: Record<string, unknown>): void {
+  const count = extra['num_images'];
+  if (count !== undefined && !(Number.isInteger(count) && (count as number) >= 1 && (count as number) <= FAL_MAX_IMAGES)) {
+    throw new Error(`provider_options.num_images must be a whole number from 1 to ${FAL_MAX_IMAGES}. Nothing was generated.`);
+  }
+  mergeProviderOptions(input, extra, ['prompt', 'image_url', 'image_urls', 'image_style_references']);
 }
 
 /** Reference images, mapped to the model's own field, or hard-rejected BEFORE submitting if it has none. */

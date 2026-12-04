@@ -54,7 +54,7 @@ gateway client (direct REST) → media saved to `runtime.outputDir()` → `{ con
 - `tools/generateImageRequest.ts` holds the tool-level pre-billing refusals, in order. `tools/video.ts`
   `runVideoGeneration` is the one submit→render flow for both video tools. `tools/jobs.ts`
   `pollGenerationJob` is the one never-throwing poll for all three generation tools.
-- `gateways/openrouterImages.ts` is the pure (unit-tested) half of the OpenRouter image API;
+- `gateways/openrouterImages.ts` (+ `openrouterPricing.ts`) is the pure (unit-tested) half of the OpenRouter image API;
   `gateways/falModels.ts` is the per-model fal request-spec map.
 - `util/mime.ts` `detectMedia` is **the** magic-byte detector: add formats there only (a video container
   also needs its ffmpeg `demuxer` there, and its extension in `VIDEO_EXT`/`VIDEO_MIME`/`MEDIA_EXT`,
@@ -80,7 +80,10 @@ Configured "model" per gateway: Mistral = the **orchestrator LLM** (the image en
 - **Never write to stdout** except MCP protocol frames. Log through `runtime.logger` (stderr).
 - `onnx-proto` loads only through the dynamic `import('./cascade.js')` in `birefnet.ts` (first WebGPU use of
   a BiRefNet model). Never import `cascade.js` statically: it would load on every startup.
-- New gateway-specific request fields go through `provider_options`/`extra`, not hard-coded per model.
+- New gateway-specific request fields go through `provider_options`/`extra`, not hard-coded per model. Merge
+  it with `mergeProviderOptions`, listing the fields that pick what is billed or uploaded.
+- A caller-supplied URL is only fetched with `downloadUserUrl` (`util/download.ts`: public addresses, size cap),
+  never `fetch`/`getBytes`. Suites using a local server set `AIR_ALLOW_PRIVATE_URLS=1`.
 - **Tool failures return `errorResult(describeError(err))`**, never throw. Hints are plain `text` blocks
   tagged `_meta['ai-image-router/category']:'possibleCause'`, from the optional `Gateway.diagnoseFailure`
   (catch blocks `await` it with `.catch(() => [])`). No `structuredContent`, no custom content types.
@@ -115,12 +118,21 @@ Configured "model" per gateway: Mistral = the **orchestrator LLM** (the image en
 ### OpenRouter
 - Images use `/api/v1/images`, not `/chat/completions`. The body is built from the model's live
   `supported_parameters` (`/images/models/{id}/endpoints`; absent key = unsupported), persisted by
-  `FileCapabilityCache`. `imageResolutions` returning `{values:[], source:'api'}` means "the API says there
-  is no resolution parameter", which is not the same as `null`. Inspect a model with
-  `npx tsx scripts/or-image-caps.ts <id>`.
+  `FileCapabilityCache`. Never fall back to a generic list for a known record: `{values:[], source:'api'}`
+  (`lacksParameter`) means "no such parameter" (HY-World has no aspect ratio and 400s on one), `null` means
+  not loaded; the wizard, schema, health, defaults and body all follow it. Inspect a model with `npx tsx scripts/or-image-caps.ts <id>`.
+- Reference limits and meaning are per model: `input_references` min/max (min 1 = required) and
+  `input_image_role: "reference"` (style only).
 - Explicit `width`+`height` go out as `size:"WxH"` alone (combining it with `aspect_ratio`/`resolution`
-  400s). On a minimum-pixel-budget rejection the gateway retries once without `size`, at
-  `nearestAspectRatio`, not the configured default.
+  400s). A model without `size` in its record may still honour it (gpt-image) or reject it (FLUX 3.1): on a
+  rejection the gateway retries once with the nearest aspect ratio and the tier covering the requested area
+  (the caller's own `image_size` if given), never the configured defaults.
+- Configured defaults travel apart from the caller's values (`defaultQuality`, `resolutionRequested`) and are
+  resolved in the body builder, which has the record; the tool layer may run before it is loaded.
+  A default the model can't take is dropped with a note; a caller's value is refused.
+- `generate_image`'s schema is strict: an argument the model can't take is refused, never stripped (a stripped
+  argument still bills). A model with no size control refuses width/height/ico.
+- When capabilities arrive late the gateway calls `onCapabilitiesLoaded` and the runtime re-derives schemas.
 - gpt-image-2.5 silently ignores `resolution` (dropped, with a `Note:`), and its `background` is
   `auto|opaque` only, so `transparent` is refused before billing. `background` never takes a hex colour (a
   colour maps to `opaque`; the hex stays in the prompt).

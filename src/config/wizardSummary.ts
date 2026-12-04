@@ -6,10 +6,10 @@ import { APP_HOME, CONFIG_PATH, fromRoot, PROJECT_ROOT } from './paths.js';
 import { type AppConfig, GATEWAY_LABELS, type GatewayId } from './schema.js';
 import { type IssueLog, log } from './wizardPrompt.js';
 
-/** `  [4:3, 1K]`-style suffix for the default image shape; empty when no aspect ratio is set. */
+/** `  [4:3, 1K, quality low]`-style suffix for the saved image defaults; empty when none is set. */
 function describeImageShape(image: AppConfig['image']): string {
-  if (!image.defaultAspectRatio) return '';
-  return `  [${image.defaultAspectRatio}${image.defaultResolution ? ', ' + image.defaultResolution : ''}]`;
+  const parts = [image.defaultAspectRatio, image.defaultResolution, image.defaultQuality && `quality ${image.defaultQuality}`].filter(Boolean);
+  return parts.length > 0 ? `  [${parts.join(', ')}]` : '';
 }
 
 function describeBackgroundRemoval(bg: AppConfig['backgroundRemoval']): string {

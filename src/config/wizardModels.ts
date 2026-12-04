@@ -1,11 +1,10 @@
 /**
- * Wizard steps that pick generation models: the image model (+ aspect ratio,
- * resolution, async mode) and the two optional video tools. Each `configure*`
+ * Wizard steps that pick generation models: the image model (+ async mode; its shape
+ * questions live in `wizardImageOptions.ts`) and the two optional video tools. Each `configure*`
  * returns the finished config fragment, so `wizard.ts` just sequences them.
  */
-import { readFileSync } from 'node:fs';
 import prompts from 'prompts';
-import { ASPECT_RATIOS_PATH, CAPABILITY_CACHE_PATH } from './paths.js';
+import { CAPABILITY_CACHE_PATH } from './paths.js';
 import { FileCapabilityCache } from '../state/capabilityCache.js';
 import { AppConfig, GATEWAY_LABELS, GatewayId } from './schema.js';
 import type { Gateway, ListModelsResult, ModelInfo, VideoKind } from '../gateways/types.js';
@@ -17,18 +16,7 @@ import {
   matchLeaderboard,
 } from '../gateways/leaderboards.js';
 import { ask, IssueLog, log } from './wizardPrompt.js';
-
-interface AspectRatioDef {
-  value: string;
-  label: string;
-  description: string;
-  decimal: number;
-}
-
-function loadAspectRatios(): { default: string; ratios: AspectRatioDef[] } {
-  const raw = JSON.parse(readFileSync(ASPECT_RATIOS_PATH, 'utf8')) as { default: string; ratios: AspectRatioDef[] };
-  return raw;
-}
+import { askCustomResolution, askImageShape, printModelSummary, type ShapeChoice } from './wizardImageOptions.js';
 
 type ModelToolKey = 'image' | 'imageToVideo' | 'textToVideo';
 
@@ -162,88 +150,6 @@ async function chooseModel(
   return pickModel(result.models, lb, promptMessage, initialModel);
 }
 
-async function chooseAspectRatio(
-  gw: Gateway,
-  model: string,
-  initialValue: string | null,
-): Promise<{ value: string; supported: string[] | null }> {
-  const fromApi = gw.imageAspectRatios?.(model) ?? null;
-  if (fromApi && fromApi.values.length > 0) {
-    const want = initialValue && fromApi.values.includes(initialValue) ? initialValue : '1:1';
-    const { value } = await ask<'value'>({
-      type: 'select',
-      name: 'value',
-      message: 'Default aspect ratio:',
-      choices: fromApi.values.map((v) => ({ title: v, value: v })),
-      initial: Math.max(0, fromApi.values.indexOf(want)),
-    });
-    return { value, supported: fromApi.values };
-  }
-  // Fallback curated list with explanations.
-  const fallback = loadAspectRatios();
-  const wantVal = initialValue && fallback.ratios.some((r) => r.value === initialValue) ? initialValue : fallback.default;
-  const initialIdx = Math.max(0, fallback.ratios.findIndex((r) => r.value === wantVal));
-  const { value } = await ask<'value'>({
-    type: 'select',
-    name: 'value',
-    message: 'Default aspect ratio (the gateway does not advertise its own, so these are general presets):',
-    choices: fallback.ratios.map((r) => ({ title: `${r.value}: ${r.label}`, value: r.value, description: r.description })),
-    initial: initialIdx,
-  });
-  return { value, supported: null };
-}
-
-type ResolutionChoice = { value: string | null; supported: string[] | null };
-type AdvertisedResolutions = { values: string[]; source: string } | null;
-
-/** The API says this model has NO resolution parameter (distinct from "no such concept"). */
-function hasNoResolutionParam(fromApi: AdvertisedResolutions): boolean {
-  return !!fromApi && fromApi.source === 'api' && fromApi.values.length === 0;
-}
-
-async function pickAdvertisedResolution(values: string[], initialValue: string | null): Promise<ResolutionChoice> {
-  const prevIdx = initialValue ? values.indexOf(initialValue) : -1;
-  const { value } = await ask<'value'>({
-    type: 'select',
-    name: 'value',
-    message: 'Default resolution (defaulting to the highest available):',
-    choices: values.map((v) => ({ title: v, value: v })),
-    initial: prevIdx >= 0 ? prevIdx : values.length - 1, // previous, else highest
-  });
-  return { value, supported: values };
-}
-
-async function askCustomResolution(unit: 'image' | 'video', initialValue: string | null): Promise<ResolutionChoice> {
-  const { value } = await ask<'value'>({
-    type: 'text',
-    name: 'value',
-    message:
-      unit === 'image'
-        ? 'Default resolution (custom, e.g. "1024x1024"; check your provider docs for the expected format):'
-        : 'Default video resolution (e.g. "720p" or "1280x720"):',
-    initial: initialValue ?? (unit === 'video' ? '720p' : '1024x1024'),
-  });
-  return { value: value || null, supported: null };
-}
-
-async function chooseResolution(
-  gw: Gateway,
-  model: string,
-  unit: 'image' | 'video',
-  initialValue: string | null,
-): Promise<ResolutionChoice> {
-  const fromApi = unit === 'image' ? (gw.imageResolutions?.(model) ?? null) : null;
-  if (hasNoResolutionParam(fromApi)) {
-    log(`  ${model} has no resolution parameter, so it renders at its native full size; skipping.`);
-    return { value: null, supported: [] };
-  }
-  if (fromApi && fromApi.values.length > 0) return pickAdvertisedResolution(fromApi.values, initialValue);
-  if (unit === 'image' && !gw.capabilities.imageResolutionParam) {
-    return { value: null, supported: null }; // e.g. Mistral: no resolution param
-  }
-  return askCustomResolution(unit, initialValue);
-}
-
 async function chooseAsyncMode(label: string, initial: boolean): Promise<boolean> {
   const { async } = await ask<'async'>({
     type: 'toggle',
@@ -260,7 +166,7 @@ async function chooseAsyncMode(label: string, initial: boolean): Promise<boolean
 }
 
 /**
- * Image generation: model → (capability prefetch) → async mode → aspect ratio → resolution.
+ * Image generation: model → (capability prefetch) → async mode → aspect ratio → resolution → quality.
  * Returns the model too: `wizard.ts` needs it for the Mistral orchestrator default.
  */
 export async function configureImage(
@@ -273,36 +179,43 @@ export async function configureImage(
   if (!model) {
     issues.add('warning', 'image', 'No image model selected.');
     const none = { value: null, supported: null };
-    return { model, config: imageConfig(gw, null, true, none, none) };
+    return { model, config: imageConfig(gw, null, true, { aspect: none, resolution: none, quality: null }) };
   }
-  return { model, config: await askImageOptions(gw, model, prev) };
+  return { model, config: await askImageOptions(gw, issues, model, prev) };
 }
 
-/** The per-model image questions (async mode, aspect ratio, resolution) → the finished `image` config. */
-async function askImageOptions(gw: Gateway, model: ModelInfo, prev: AppConfig['image'] | null): Promise<AppConfig['image']> {
-  // Pull the model's live capabilities (OpenRouter `supported_parameters`) so the
-  // aspect-ratio / resolution prompts below offer what THIS model takes, and skip
-  // the resolution question entirely for a model that has no such parameter.
-  // Also persists the answer, so the server's first start after configuring needn't wait on it.
-  if (gw.prepare) await gw.prepare({ imageModel: model.id, cache: new FileCapabilityCache(CAPABILITY_CACHE_PATH) }).catch(() => undefined);
+/** The per-model image questions (async mode, then the shape defaults) → the finished `image` config. */
+async function askImageOptions(gw: Gateway, issues: IssueLog, model: ModelInfo, prev: AppConfig['image'] | null): Promise<AppConfig['image']> {
+  await loadCapabilities(gw, issues, model.id);
+  printModelSummary(gw, model.id);
   const async = await chooseAsyncMode('image', prev?.async ?? true);
-  const aspect = await chooseAspectRatio(gw, model.id, prev?.defaultAspectRatio ?? null);
-  const resolution = await chooseResolution(gw, model.id, 'image', prev?.defaultResolution ?? null);
-  return imageConfig(gw, model, async, aspect, resolution);
+  return imageConfig(gw, model, async, await askImageShape(gw, model.id, prev));
+}
+
+/**
+ * Pull the model's live capabilities (OpenRouter `supported_parameters`) so the questions offer
+ * what THIS model takes. Also persists the answer, so the server's first start needn't wait on it.
+ */
+async function loadCapabilities(gw: Gateway, issues: IssueLog, model: string): Promise<void> {
+  if (!gw.prepare) return;
+  await gw.prepare({ imageModel: model, cache: new FileCapabilityCache(CAPABILITY_CACHE_PATH), fresh: true }).catch(() => undefined);
+  if (gw.id === 'openrouter' && gw.imageAspectRatios?.(model)?.source === 'fallback') {
+    issues.add('warning', 'image', `Could not read the capabilities of ${model}; the choices below are generic presets and may not apply to it.`);
+  }
 }
 
 function imageConfig(
   gw: Gateway,
   model: ModelInfo | null,
   async: boolean,
-  aspect: { value: string | null; supported: string[] | null },
-  resolution: ResolutionChoice,
+  { aspect, resolution, quality }: { aspect: ShapeChoice; resolution: ShapeChoice; quality: string | null },
 ): AppConfig['image'] {
   return {
     model: model ? model.id : null,
     edenProvider: gw.id === 'edenai' ? (model?.provider ?? null) : null,
     defaultAspectRatio: aspect.value,
     defaultResolution: resolution.value,
+    defaultQuality: quality,
     supportedAspectRatios: aspect.supported,
     supportedResolutions: resolution.supported,
     async,
@@ -350,7 +263,7 @@ async function askVideoTiming(prev: VideoToolPrev): Promise<{ fps: number; durat
 /** The per-model video questions (async mode, resolution, FPS, duration) → the enabled tool's config. */
 async function askVideoOptions(gw: Gateway, model: ModelInfo, label: string, prev: VideoToolPrev): Promise<AppConfig['textToVideo']> {
   const asyncMode = await chooseAsyncMode(label, prev?.async ?? true);
-  const res = await chooseResolution(gw, model.id, 'video', prev?.defaultResolution ?? null);
+  const res = await askCustomResolution('video', prev?.defaultResolution ?? null);
   const { fps, duration } = await askVideoTiming(prev);
   return {
     enabled: true,

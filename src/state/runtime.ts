@@ -128,6 +128,7 @@ export class Runtime {
     this.tinifyToken = tinifyToken;
     this.httpAuthToken = httpAuthToken;
     this.gateway = gateway;
+    this.watchCapabilities(gateway);
     // Force a fresh ONNX session for the new config. The old one is RELEASED (its native
     // memory isn't freed by dropping the reference), and any init still loading becomes
     // stale: the generation bump stops it from installing itself when it finishes.
@@ -165,13 +166,7 @@ export class Runtime {
     try {
       await this.applyConfig(await loadConfig());
       this.health.markReloaded();
-      for (const listener of this.reloadListeners) {
-        try {
-          listener();
-        } catch (err) {
-          this.logger.warn('Reload listener failed', { error: (err as Error).message });
-        }
-      }
+      this.announceReload();
       return { ok: true, message: 'Configuration reloaded successfully.' };
     } catch (err) {
       const message = (err as Error).message;
@@ -179,6 +174,23 @@ export class Runtime {
       this.logger?.error('Reload failed; the previous configuration is still active', { error: message });
       return { ok: false, message: `${message} (the previous configuration is still active)` };
     }
+  }
+
+  private announceReload(): void {
+    for (const listener of this.reloadListeners) {
+      try {
+        listener();
+      } catch (err) {
+        this.logger.warn('Reload listener failed', { error: (err as Error).message });
+      }
+    }
+  }
+
+  /** Re-derive tool schemas when the active gateway learns a model's capabilities after they were built. */
+  watchCapabilities(gateway: Gateway): void {
+    gateway.onCapabilitiesLoaded = () => {
+      if (gateway === this.gateway) this.announceReload();
+    };
   }
 
   /**

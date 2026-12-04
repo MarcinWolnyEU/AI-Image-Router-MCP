@@ -8,15 +8,20 @@ import {
   buildOpenRouterImageBody,
   enumValues,
   explainOpenRouterError,
+  hasSizeControl,
   isDeterministicFailure,
   isOpenRouterCreditLimit,
   isSizeRejection,
   OpenRouterApiError,
+  parseErrorBody,
   parseImageModelEndpoints,
+  referenceSemanticsFor,
   toOpenRouterApiError,
   type BuiltImageRequest,
   type OpenRouterImageCapabilities,
 } from './openrouterImages.js';
+import { mergeProviderOptions } from './providerOptions.js';
+import { imagePriceLabel, type PriceSelection } from './openrouterPricing.js';
 import type {
   Gateway,
   GatewayCapabilities,
@@ -107,14 +112,15 @@ export class OpenRouterGateway implements Gateway {
    * Best-effort warm-up: cache the configured image model's capabilities. Never throws.
    * With a persistent `cache`, a stored answer (≤ 7 days old) is used at once, a warm start
    * makes no network call, and one older than an hour is refreshed in the background for the
-   * next start. Only a cold start waits on `/images/models/{id}/endpoints`.
+   * next start. Only a cold start waits on `/images/models/{id}/endpoints`. `fresh` (the wizard)
+   * asks the API first and falls back to the stored answer.
    */
-  async prepare(ctx: { imageModel?: string | null; cache?: CapabilityCache }): Promise<void> {
+  async prepare(ctx: { imageModel?: string | null; cache?: CapabilityCache; fresh?: boolean }): Promise<void> {
     const model = ctx.imageModel;
     if (!model) return;
     const key = `openrouter:image-caps:${model}`;
     const hit = readCachedCapabilities(ctx.cache, key);
-    if (hit) {
+    if (hit && !ctx.fresh) {
       this.imageCaps.set(model, hit.caps);
       if (hit.ageMs > CAPS_CACHE_REFRESH_MS) {
         void this.fetchImageCapabilities(model, undefined, { force: true }).then((fresh) => {
@@ -123,8 +129,18 @@ export class OpenRouterGateway implements Gateway {
       }
       return;
     }
-    const caps = await this.fetchImageCapabilities(model);
+    const caps = await this.fetchImageCapabilities(model, undefined, { force: ctx.fresh === true });
     if (caps) ctx.cache?.set(key, caps);
+    else if (hit) this.storeCapabilities(model, hit.caps);
+  }
+
+  onCapabilitiesLoaded?: () => void;
+
+  /** Keep a model's record; the first one for a model is announced (schemas were built without it). */
+  private storeCapabilities(model: string, caps: OpenRouterImageCapabilities): void {
+    const first = !this.imageCaps.has(model);
+    this.imageCaps.set(model, caps);
+    if (first) this.onCapabilitiesLoaded?.();
   }
 
   /** Cached capabilities for a model (null when never fetched / fetch failed). */
@@ -159,7 +175,7 @@ export class OpenRouterGateway implements Gateway {
           this.logger.warn('OpenRouter image capability lookup returned no endpoints; using static defaults', { model });
           return null;
         }
-        this.imageCaps.set(model, caps);
+        this.storeCapabilities(model, caps);
         this.logger.info('OpenRouter image model capabilities loaded', {
           model,
           providers: caps.providers,
@@ -185,9 +201,10 @@ export class OpenRouterGateway implements Gateway {
     };
   }
 
+  /** With live capabilities the model's own enum; empty means it has NO aspect-ratio parameter. */
   imageAspectRatios(model: string): OptionList {
-    const api = enumValues(this.imageCapabilities(model), 'aspect_ratio');
-    if (api && api.length > 0) return { values: api, source: 'api' };
+    const caps = this.imageCapabilities(model);
+    if (caps) return { values: enumValues(caps, 'aspect_ratio') ?? [], source: 'api' };
     const values = /gemini/i.test(model) ? [...OPENROUTER_ASPECT_RATIOS, ...OPENROUTER_ASPECT_RATIOS_TALL] : OPENROUTER_ASPECT_RATIOS;
     return { values, source: 'fallback' };
   }
@@ -207,10 +224,10 @@ export class OpenRouterGateway implements Gateway {
     return { values: OPENROUTER_IMAGE_SIZES, source: 'fallback' };
   }
 
-  /** `quality` levels (gpt-image-2.5: auto|low|medium|high|xhigh|max); null when the model has none / unknown. */
+  /** `quality` levels (gpt-image-2.5: auto|low|medium|high|xhigh|max); empty = no such knob, null = unknown. */
   imageQualityLevels(model: string): OptionList | null {
-    const api = enumValues(this.imageCapabilities(model), 'quality');
-    return api && api.length > 0 ? { values: api, source: 'api' } : null;
+    const caps = this.imageCapabilities(model);
+    return caps ? { values: enumValues(caps, 'quality') ?? [], source: 'api' } : null;
   }
 
   /** `n` when the model's live capabilities advertise it as a range (gpt-image-1-mini: 1..10); null otherwise. */
@@ -226,28 +243,28 @@ export class OpenRouterGateway implements Gateway {
     return { values: enumValues(caps, 'background') ?? [], source: 'api' };
   }
 
-  /**
-   * `input_references` is generic image-to-image conditioning: the reference
-   * constrains the SUBJECT/geometry. Style-only use is not a separate field, so
-   * we honour it by steering the prompt instead of pretending it is native.
-   */
-  referenceSemantics(_model: string): ReferenceSemantics {
-    return {
-      native: 'subject',
-      supported: ['subject', 'style'],
-      steered: ['style'],
-      field: 'input_references',
-      note: 'Image-to-image conditioning on the reference subject/geometry (max 16). Style-only use is steered through the prompt, not a separate field.',
-    };
+  /** Per model, from its record: none, subject conditioning or style references, with the count limits. */
+  referenceSemantics(model: string): ReferenceSemantics | null {
+    return referenceSemanticsFor(this.imageCapabilities(model));
   }
 
+  imageSizeControl(model: string): boolean {
+    return hasSizeControl(this.imageCapabilities(model));
+  }
+
+  /** List price of one render with this choice; null when unknown. */
+  imagePriceLabel(model: string, selection: PriceSelection = {}): string | null {
+    return imagePriceLabel(this.imageCapabilities(model)?.pricing ?? [], selection);
+  }
+
+  /** The Image API's own list: `/models` also names routers (`openrouter/auto`) that 404 on `/images`. */
   async listImageModels(signal?: AbortSignal): Promise<ListModelsResult> {
-    const data = await getJson<{ data: ORModel[] }>(`${BASE}/models?output_modalities=image`, {
+    const data = await getJson<{ data: ORModel[] }>(`${BASE}/images/models`, {
       headers: this.headers(),
       signal,
     });
     const models = (data.data ?? [])
-      .filter((m) => m.architecture?.output_modalities?.includes('image'))
+      .filter((m) => m.architecture?.output_modalities?.includes('image') ?? true)
       .map<ModelInfo>((m) => ({
         id: m.id,
         ...(m.name !== undefined ? { name: m.name } : {}),
@@ -341,17 +358,8 @@ export class OpenRouterGateway implements Gateway {
     attempt: number,
     maxAttempts: number,
   ): Promise<'same-attempt' | 'next-attempt'> {
-    // Provider refused our exact pixel size (e.g. gpt-image: "below the current
-    // minimum pixel budget" for 256x256). Fall back to aspect_ratio + tier, the
-    // model renders at its native size and the tool layer downsizes locally if
-    // it must (ico); a failed request is never billed.
     if (run.built.exactSize && isSizeRejection(err)) {
-      const reason = err instanceof GatewayHttpError ? explainOpenRouterError(err.status, err.bodyText, params.model).message : String(err);
-      this.logger.warn('OpenRouter rejected the exact size; retrying with aspect_ratio/resolution instead', { model: params.model, size: run.built.body['size'], reason });
-      run.warnings.push(`Exact size ${String(run.built.body['size'])} was rejected by the provider (${reason}); rendered at the model's native size instead.`);
-      run.built = buildOpenRouterImageBody(params, caps, { noExactSize: true });
-      run.warnings.push(...run.built.warnings);
-      params.onProgress?.('retrying without exact size');
+      this.dropExactSize(err, params, caps, run);
       return 'same-attempt'; // a request-shape fix, not a transient failure
     }
     if (attempt < maxAttempts && err instanceof GatewayHttpError && err.status >= 500 && !isDeterministicFailure(err.bodyText)) {
@@ -360,6 +368,21 @@ export class OpenRouterGateway implements Gateway {
       return 'next-attempt';
     }
     throw explainHttpError(err, params.model);
+  }
+
+  /**
+   * The provider refused our exact pixel size (FLUX 3.1 takes tiers only; gpt-image has a minimum
+   * pixel budget). Rebuild with the closest aspect ratio + tier the model has; the tool layer
+   * downsizes locally if it must (ico). A failed request is never billed.
+   */
+  private dropExactSize(err: unknown, params: ImageGenParams, caps: OpenRouterImageCapabilities | null, run: ImageRun): void {
+    const size = String(run.built.body['size']);
+    const reason = rejectionReason(err);
+    this.logger.warn('OpenRouter rejected the exact size; retrying with aspect_ratio/resolution instead', { model: params.model, size, reason });
+    run.built = buildOpenRouterImageBody(params, caps, { noExactSize: true });
+    // The first body's notes describe a request that was never rendered.
+    run.warnings = [`Exact size ${size} was rejected by the provider: ${reason}`, ...run.built.warnings];
+    params.onProgress?.('retrying without exact size');
   }
 
   /**
@@ -591,6 +614,12 @@ interface ImageRun {
   warnings: string[];
 }
 
+/** The provider's own words for a rejection, without our status headline. */
+function rejectionReason(err: unknown): string {
+  const message = err instanceof GatewayHttpError ? parseErrorBody(err.bodyText)?.message : undefined;
+  return message ?? String(err);
+}
+
 /** Wrap a raw HTTP failure into an explained one; anything else passes through unchanged. */
 function explainHttpError(err: unknown, model: string): unknown {
   return err instanceof GatewayHttpError ? toOpenRouterApiError(err, model) : err;
@@ -629,7 +658,7 @@ function buildVideoBodies(params: VideoGenParams): { core: Record<string, unknow
   if (params.resolution) optional['resolution'] = params.resolution;
   if (params.aspectRatio) optional['aspect_ratio'] = params.aspectRatio;
   if (params.duration != null) optional['duration'] = params.duration;
-  if (params.extra) Object.assign(optional, params.extra);
+  if (params.extra) mergeProviderOptions(optional, params.extra, ['model', 'prompt', 'n', 'frame_images', 'input_references']);
   return { core, optional };
 }
 
@@ -653,6 +682,8 @@ function readCachedCapabilities(cache: CapabilityCache | undefined, key: string)
   const hit = cache?.get(key, CAPS_CACHE_MAX_AGE_MS);
   const cached = hit?.value as OpenRouterImageCapabilities | undefined;
   if (!hit || !cached || typeof cached !== 'object' || !cached.params || typeof cached.params !== 'object') return null;
+  // A record from before pricing was stored is still good offline; it counts as stale so it is refreshed.
+  if (!Array.isArray(cached.pricing)) return { caps: { ...cached, pricing: [] }, ageMs: Number.POSITIVE_INFINITY };
   return { caps: cached, ageMs: hit.ageMs };
 }
 

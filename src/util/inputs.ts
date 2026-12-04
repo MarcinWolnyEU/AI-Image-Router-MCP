@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { extFromMime, parseDataUrl, readFileHead, saveDownloadCopy } from './files.js';
 import { detectImageMime, detectMedia, sniffImageMime } from './mime.js';
+import { downloadUserUrl, type Download } from './download.js';
 import type { ReferenceImage } from '../gateways/types.js';
 
 /** Connection/download timeout for fetching a remote reference image. */
@@ -97,20 +98,19 @@ interface ResolvedRef {
 
 const asReference = (bytes: Buffer, mimeType: string): ResolvedRef => ({ image: { bytes, mimeType, role: 'reference' } });
 
+const MAX_REFERENCE_BYTES = 50 * 1024 * 1024;
+
 /** Download a remote reference (15s timeout); every failure mode gets a clear message. */
 async function fetchReferenceBytes(url: string): Promise<{ bytes: Buffer; contentType: string }> {
-  let res: Response;
+  let res: Download;
   try {
-    res = await fetch(url, { signal: AbortSignal.timeout(REFERENCE_DOWNLOAD_TIMEOUT_MS) });
+    res = await downloadUserUrl(url, { maxBytes: MAX_REFERENCE_BYTES, timeoutMs: REFERENCE_DOWNLOAD_TIMEOUT_MS });
   } catch (err) {
-    const e = err as Error;
-    if (e.name === 'TimeoutError') throw new Error(`download timed out after ${REFERENCE_DOWNLOAD_TIMEOUT_MS / 1000}s`);
-    throw new Error(`could not download (${e.message})`);
+    throw new Error(`could not download (${(err as Error).message})`);
   }
-  if (!res.ok) throw new Error(`could not download (HTTP ${res.status})`);
-  const bytes = Buffer.from(await res.arrayBuffer());
-  if (bytes.length === 0) throw new Error('downloaded an empty file');
-  return { bytes, contentType: (res.headers.get('content-type') ?? '').split(';')[0]!.trim() };
+  if (res.status < 200 || res.status >= 300) throw new Error(`could not download (HTTP ${res.status})`);
+  if (res.bytes.length === 0) throw new Error('downloaded an empty file');
+  return res;
 }
 
 /** Remote URL: download a local copy and optionally persist it as a `z-download-` file. */
@@ -270,17 +270,18 @@ function sniffKind(bytes: Buffer): { kind: MediaKind; mimeType: string } {
   return { kind: 'image', mimeType: d?.kind === 'image' ? d.mime : sniffImageMime(bytes) };
 }
 
+/** A video input can be large; past this it is better downloaded and passed as a file. */
+const MAX_MEDIA_BYTES = 512 * 1024 * 1024;
+
 /**
  * Remote media: magic bytes first (an AVIF served as octet-stream, or a mislabelled header). The
  * content-type only picks the kind for bytes no signature matches, and the video tools refuse
  * such bytes (`identifyVideo`), so a playlist served as `video/mp4` is never saved as one.
  */
 async function mediaFromUrl(url: string): Promise<ResolvedMedia> {
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Failed to fetch ${url}: HTTP ${res.status}`);
-  const bytes = Buffer.from(await res.arrayBuffer());
+  const { status, bytes, contentType: ct } = await downloadUserUrl(url, { maxBytes: MAX_MEDIA_BYTES, timeoutMs: 600_000 });
+  if (status < 200 || status >= 300) throw new Error(`Failed to fetch ${url}: HTTP ${status}`);
   if (detectMedia(bytes)) return { ...sniffKind(bytes), bytes };
-  const ct = (res.headers.get('content-type') ?? '').split(';')[0]!.trim();
   if (ct.startsWith('video/')) return { kind: 'video', mimeType: ct, bytes };
   if (ct.startsWith('image/')) return { kind: 'image', mimeType: ct, bytes };
   return { ...sniffKind(bytes), bytes };

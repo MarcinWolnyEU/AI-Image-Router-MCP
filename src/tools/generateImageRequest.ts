@@ -2,7 +2,7 @@ import { runtime } from '../state/runtime.js';
 import { CONFIGURE_COMMAND } from '../config/paths.js';
 import { resolveReferenceImages } from '../util/inputs.js';
 import { aspectRatioValue } from '../util/aspect.js';
-import type { Gateway, ImageGenParams, ReferenceMode, ReferenceSemantics } from '../gateways/types.js';
+import { lacksParameter, type Gateway, type ImageGenParams, type ReferenceMode, type ReferenceSemantics } from '../gateways/types.js';
 import type { ImageJobMediaOpts } from '../state/generationJobs.js';
 import { errorResult, type ToolResult } from './helpers.js';
 import { ICO_ALLOWED_SIZES, pickGenerationResolution, type SquareFit } from '../media/ico.js';
@@ -53,8 +53,38 @@ export type Phases = Record<string, number>;
  */
 function squareAspectFor(gateway: Gateway, model: string, fallback: string | null): string | null {
   const ratios = gateway.imageAspectRatios?.(model);
+  if (lacksParameter(ratios)) return null;
   if (!ratios || ratios.values.length === 0 || ratios.values.includes('1:1')) return '1:1';
   return fallback;
+}
+
+/** A model with one fixed output: a size (an icon is one) would be billed at full size and still not honoured. */
+function refuseUnsupportedSize(a: Args, gateway: Gateway, model: string): Refusal | null {
+  const sized = a['width'] != null || a['height'] != null || a['output_format'] === 'ico';
+  if (!sized || gateway.imageSizeControl?.(model) !== false) return null;
+  return refuse(`The configured model (${model}) cannot render to a requested size, so width, height and output_format:"ico" cannot be honoured. Nothing was generated.`, [
+    'Generate without them, then resize with transform_media (for an icon: crop_media to a square, then transform_media output_format:"ico").',
+  ]);
+}
+
+/**
+ * Refuse a shape or size the model cannot render. This and the later checks read the model's
+ * capabilities, so wait for them first if startup did not get them.
+ */
+async function refuseUnsupportedShape(a: Args, gateway: Gateway, model: string): Promise<Refusal | null> {
+  await gateway.prepare?.({ imageModel: model }).catch(() => undefined);
+  return refuseUnsupportedAspect(a, gateway, model) ?? refuseUnsupportedSize(a, gateway, model);
+}
+
+/** The configured default shape, unless the model has no such parameter (a stale or hand-written config). */
+function defaultAspectFor(gateway: Gateway, model: string, cfg: Config): string | null {
+  return lacksParameter(gateway.imageAspectRatios?.(model)) ? null : cfg.image.defaultAspectRatio;
+}
+
+/** An explicit shape the model cannot take is refused: dropping it would bill a render nobody asked for. */
+function refuseUnsupportedAspect(a: Args, gateway: Gateway, model: string): Refusal | null {
+  if (a['aspect_ratio'] == null || !lacksParameter(gateway.imageAspectRatios?.(model))) return null;
+  return refuse(`The configured model (${model}) has no aspect-ratio parameter, so aspect_ratio cannot be honoured. Nothing was generated.`);
 }
 
 /** Validate and resolve a tool call into an {@link ImageRequest}, or the refusal to return. */
@@ -66,6 +96,8 @@ export async function prepareImageRequest(a: Args, signal: AbortSignal | undefin
   if (!basics.ok) return basics;
   const { model, prompt } = basics.value;
 
+  const unsupported = await refuseUnsupportedShape(a, gateway, model);
+  if (unsupported) return unsupported;
   const out = planOutput(a, gateway, model, cfg);
   if (!out.ok) return out;
 
@@ -172,7 +204,8 @@ function planOutput(a: Args, gateway: Gateway, model: string, cfg: Config): Chec
 function resolveAspectRatio(a: Args, format: OutputFormat | null, gateway: Gateway, model: string, cfg: Config): string | null {
   const explicit = a['aspect_ratio'] as string | undefined;
   if (explicit != null) return explicit;
-  return format === 'ico' ? squareAspectFor(gateway, model, cfg.image.defaultAspectRatio) : cfg.image.defaultAspectRatio;
+  const fallback = defaultAspectFor(gateway, model, cfg);
+  return format === 'ico' ? squareAspectFor(gateway, model, fallback) : fallback;
 }
 
 function widthFromHeight(a: Args, aspectRatio: string | null): number | undefined {
@@ -225,10 +258,19 @@ function unsupportedReferenceMode(model: string, mode: ReferenceMode, semantics:
     [
       semantics.note ?? `This model only provides "${semantics.native}" reference semantics.`,
       mode === 'subject'
-        ? 'For subject/geometry conditioning use an image-edit model (e.g. `fal-ai/flux-2-pro/edit` on fal, or an OpenRouter image model, whose `input_references` are image-to-image).'
+        ? 'For subject/geometry conditioning use an image-edit model (e.g. `fal-ai/flux-2-pro/edit` on fal, or an OpenRouter image model with subject references; health_status shows which kind the configured model takes).'
         : `Use reference_mode:"${semantics.native}", or omit reference_mode to accept the model's native behaviour.`,
     ],
   );
+}
+
+/** Fewer references than the model requires, or more than it takes; a count of 0 is only ever "too few". */
+function refuseReferenceCount(count: number, semantics: ReferenceSemantics | null, model: string): Refusal | null {
+  const min = semantics?.min ?? 0;
+  const max = semantics?.max ?? Infinity;
+  if (count < min) return refuse(`The configured model (${model}) needs at least ${min} reference image(s) on every call; ${count} given. Nothing was generated.`);
+  if (count > max) return refuse(`The configured model (${model}) accepts at most ${max} reference image(s); ${count} given. Nothing was generated.`);
+  return null;
 }
 
 /**
@@ -240,6 +282,8 @@ function planReferences(a: Args, gateway: Gateway, model: string): Checked<Refer
   const semantics: ReferenceSemantics | null = gateway.referenceSemantics?.(model) ?? null;
   const plan: ReferencePlan = { inputs, mode, semantics };
 
+  const badCount = refuseReferenceCount(inputs?.length ?? 0, semantics, model);
+  if (badCount) return badCount;
   if (!inputs || inputs.length === 0) {
     return mode ? refuse('`reference_mode` only applies together with `reference_images`.') : ok(plan);
   }
@@ -258,7 +302,7 @@ function planReferenceMode(plan: ReferencePlan, gateway: Gateway, model: string)
   if (!semantics && gateway.referenceSemantics) {
     return refuse(
       `The configured model (${model}) has no image-conditioning input, so reference_images cannot be used. Nothing was generated.`,
-      ['Remove reference_images, or configure a model that takes them (fal: krea/v2/* for style references, fal-ai/flux-2-pro/edit for subject conditioning).'],
+      ['Remove reference_images, or configure a model that takes them (health_status shows what the configured model accepts).'],
     );
   }
   if (!semantics) {
@@ -366,10 +410,12 @@ function buildImageParams({ a, cfg, model, prompt, out, refs, constraints, refer
     model,
     aspectRatio: out.aspectRatio,
     resolution: (a['image_size'] as string | undefined) ?? cfg.image.defaultResolution,
+    fromConfig: { aspectRatio: a['aspect_ratio'] == null, resolution: a['image_size'] == null },
     ...(out.width != null ? { width: out.width } : {}),
     ...(out.height != null ? { height: out.height } : {}),
     ...samplingParams(a),
     ...(quality ? { quality } : {}),
+    defaultQuality: cfg.image.defaultQuality,
     edenProvider: cfg.image.edenProvider,
     ...(references ? { references } : {}),
     ...(refs.mode ? { referenceMode: refs.mode } : {}),
@@ -407,7 +453,9 @@ function constraintFields(constraints: CompiledConstraints): Partial<ImageGenPar
 function applyIcoResolution(params: ImageGenParams, format: OutputFormat | null, gateway: Gateway, model: string): void {
   if (format !== 'ico' || params.width == null) return;
   const res = pickGenerationResolution(gateway.imageResolutions?.(model)?.values ?? [], params.width);
-  if (res) params.resolution = res;
+  if (!res) return;
+  params.resolution = res;
+  params.fromConfig = { ...params.fromConfig, resolution: true }; // derived here, not the caller's
 }
 
 // ---- Output settings & request snapshot ---------------------------------------------------
@@ -452,7 +500,7 @@ function describeRequest(cfg: Config, params: ImageGenParams, out: OutputPlan, c
     model: params.model,
     resolution: params.resolution ?? '(default)',
     aspectRatio: params.aspectRatio ?? '(default)',
-    quality: params.quality ?? '(default)',
+    quality: params.quality ?? params.defaultQuality ?? '(default)',
     size: describeSize(out),
     promptChars: params.prompt.length,
     referenceCount: params.references?.length ?? 0,

@@ -3,7 +3,7 @@ import { CONFIGURE_COMMAND } from '../config/paths.js';
 import type { McpServer, RegisteredTool } from "@modelcontextprotocol/server";
 import { runtime } from '../state/runtime.js';
 import { resolveImageInput } from '../util/inputs.js';
-import { getBytes } from '../util/http.js';
+import { downloadUserUrl } from '../util/download.js';
 import { saveMedia } from '../util/files.js';
 import { describeError, errorResult, resolveOutputOptions, saveAndRender, NOTHING_RETURNED_NOTE, OUTPUT_MODE_DESCRIPTION, type ToolResult } from './helpers.js';
 import { BG_MODELS, type BgModelKey } from '../bgremoval/models.js';
@@ -12,7 +12,10 @@ import { BG_MODELS, type BgModelKey } from '../bgremoval/models.js';
 async function loadInputBytes(image: string, signal: AbortSignal): Promise<Buffer | null> {
   const resolved = await resolveImageInput(image);
   if (resolved.bytes) return resolved.bytes;
-  return resolved.url ? getBytes(resolved.url, { signal }) : null;
+  if (!resolved.url) return null;
+  const { status, bytes } = await downloadUserUrl(resolved.url, { signal, timeoutMs: 120_000 });
+  if (status < 200 || status >= 300) throw new Error(`Failed to fetch ${resolved.url}: HTTP ${status}`);
+  return bytes;
 }
 
 /** Save/preview the cutout per the output settings and build the tool reply. */

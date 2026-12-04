@@ -6,13 +6,16 @@ process.env.AIR_WIZARD_SKIP_TTY_CHECK = '1';
 // Write to a throwaway config so the harness never clobbers the real config.json.
 process.env.AIR_MCP_CONFIG = 'config.wizard-test.json';
 
-// Sequence matches the OpenRouter wizard path (see wizard.ts).
+// Sequence matches the OpenRouter wizard path (see wizard.ts). The three shape questions depend on
+// the model's live record: this one has all of them.
 prompts.inject([
   'openrouter', // gateway
   'default', // token method (uses "openrouter token.txt")
-  'google/gemini-2.5-flash-image', // image model
+  'black-forest-labs/flux-3-1-image', // image model
+  true, // async image jobs?
   '16:9', // aspect ratio
   '2K', // resolution
+  'low', // quality
   false, // enable image-to-video?
   false, // enable text-to-video?
   'auto', // execution provider (asked first now)
@@ -21,7 +24,7 @@ prompts.inject([
   'today', // logging policy
   'output', // output dir
   true, // inline preview?
-  false, // http mode?
+  'stdio', // transport
 ]);
 
 await import('../src/config/wizard.js');

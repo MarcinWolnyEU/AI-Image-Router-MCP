@@ -15,11 +15,13 @@
  *
  * Contract details + live-verified quirks: docs/API-NOTES.md (OpenRouter section).
  */
-import type { ImageGenParams } from './types.js';
+import type { ImageGenParams, ReferenceSemantics } from './types.js';
+import { imagePriceLabel, type PriceRow } from './openrouterPricing.js';
+import { mergeProviderOptions } from './providerOptions.js';
 import { GatewayHttpError } from '../util/http.js';
 import { parseBackgroundSpec } from '../media/palette.js';
 import { referenceToUrl } from '../util/inputs.js';
-import { nearestAspectRatio } from '../util/aspect.js';
+import { nearestAspectRatio, pickGenerationResolution } from '../util/aspect.js';
 
 // ---------------------------------------------------------------------------
 // Capabilities
@@ -40,6 +42,10 @@ export interface OpenRouterImageCapabilities {
   /** Provider-specific keys accepted under `provider.options[slug]`. */
   passthrough: string[];
   supportsStreaming: boolean;
+  /** List prices across the endpoints. */
+  pricing: PriceRow[];
+  /** `edit` (the reference is edited/conditioned on) or `reference` (it only sets the style). */
+  inputImageRole?: string;
   fetchedAt: number;
 }
 
@@ -49,6 +55,8 @@ interface EndpointRecord {
   supported_parameters?: Record<string, unknown>;
   allowed_passthrough_parameters?: string[];
   supports_streaming?: boolean;
+  pricing?: PriceRow[];
+  input_image_role?: string;
 }
 
 function parseDescriptor(raw: unknown): ImageParamDescriptor | null {
@@ -95,12 +103,15 @@ export function parseImageModelEndpoints(model: string, json: unknown, now = Dat
   for (const ep of endpoints) mergeEndpointParams(params, ep);
   const providers = endpoints.map((ep) => ep.provider_name).filter((n): n is string => !!n);
   const passthrough = endpoints.flatMap((ep) => ep.allowed_passthrough_parameters ?? []);
+  const inputImageRole = endpoints.map((ep) => ep.input_image_role).find(Boolean);
   return {
     model: root.id ?? model,
     params,
     providers: [...new Set(providers)],
     passthrough: [...new Set(passthrough)],
     supportsStreaming: endpoints.some((ep) => ep.supports_streaming),
+    pricing: endpoints.flatMap((ep) => ep.pricing ?? []),
+    ...(inputImageRole ? { inputImageRole } : {}),
     fetchedAt: now,
   };
 }
@@ -114,6 +125,51 @@ export function enumValues(caps: OpenRouterImageCapabilities | null | undefined,
 /** Whether a parameter is supported at all (unknown caps → optimistic `true`). */
 export function supportsParam(caps: OpenRouterImageCapabilities | null | undefined, key: string): boolean {
   return caps ? key in caps.params : true;
+}
+
+/**
+ * Can the output size or shape be influenced at all? A model with no `aspect_ratio`,
+ * `resolution` or `size` (HY-World panorama) 400s on each of them. A missing `size` alone says
+ * nothing: gpt-image honours it without advertising it.
+ */
+export function hasSizeControl(caps: OpenRouterImageCapabilities | null | undefined): boolean {
+  return ['aspect_ratio', 'resolution', 'size'].some((key) => supportsParam(caps, key));
+}
+
+/** How many `input_references` the model takes; null when it takes none, undefined when unknown. */
+function referenceRange(caps: OpenRouterImageCapabilities | null | undefined): { min: number; max: number } | null | undefined {
+  if (!caps) return undefined;
+  const d = caps.params['input_references'];
+  return d && d.type === 'range' && d.max > 0 ? { min: d.min, max: d.max } : null;
+}
+
+/** "required, 1–8 per call" / "up to 10 per call". */
+const referenceCountText = ({ min, max }: { min: number; max: number }): string =>
+  min > 0 ? `required on every call, ${min}–${max} images` : `up to ${max} per call`;
+
+/** What a model's reference images do, from its record; null when it has no image input at all. */
+export function referenceSemanticsFor(caps: OpenRouterImageCapabilities | null | undefined): ReferenceSemantics | null {
+  const limits = referenceRange(caps);
+  if (limits === null) return null;
+  const counted = limits ? { min: limits.min, max: limits.max } : {};
+  const count = limits ? referenceCountText(limits) : 'up to 16 per call';
+  if (caps?.inputImageRole === 'reference') {
+    return {
+      native: 'style',
+      supported: ['style'],
+      field: 'input_references',
+      note: `Style references (${count}): the look of the reference is adopted, not its object design.`,
+      ...counted,
+    };
+  }
+  return {
+    native: 'subject',
+    supported: ['subject', 'style'],
+    steered: ['style'],
+    field: 'input_references',
+    note: `Image-to-image conditioning on the reference subject/geometry (${count}). Style-only use is steered through the prompt, not a separate field.`,
+    ...counted,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -150,61 +206,124 @@ function acceptedSuffix(ctx: BodyCtx, key: string): string {
   return v ? ` Accepted: ${v.join(', ')}.` : '';
 }
 
-/** `aspect_ratio`: refused when the model advertises an enum that lacks it. */
-function mapAspectRatio(ctx: BodyCtx, aspectRatio: string): void {
-  const ratios = enumValues(ctx.caps, 'aspect_ratio');
-  if (ratios && !ratios.includes(aspectRatio)) {
-    throw new Error(`Aspect ratio "${aspectRatio}" is not supported by ${ctx.model}.${acceptedSuffix(ctx, 'aspect_ratio')} Nothing was generated.`);
-  }
-  ctx.body['aspect_ratio'] = aspectRatio;
-}
+/** How messages name each shape field, and what a model without it does instead. */
+const SHAPE_FIELDS = {
+  aspect_ratio: { name: 'Aspect ratio', parameter: 'aspect-ratio parameter', instead: 'the model chose the shape' },
+  resolution: { name: 'Resolution tier', parameter: 'resolution-tier parameter', instead: 'the model rendered at its native full size (kept as-is, never downscaled)' },
+};
 
-/** `resolution` tier: dropped (with a note) when the model has no such parameter at all. */
-function mapResolution(ctx: BodyCtx, resolution: string): void {
-  if (!supportsParam(ctx.caps, 'resolution')) {
-    ctx.warnings.push(
-      `${ctx.model} has no resolution-tier parameter, so "${resolution}" was not sent — the model rendered at its native full size (kept as-is, never downscaled).`,
-    );
-    return;
-  }
-  const tiers = enumValues(ctx.caps, 'resolution');
-  if (tiers && !tiers.includes(resolution)) {
-    throw new Error(`Resolution tier "${resolution}" is not supported by ${ctx.model}.${acceptedSuffix(ctx, 'resolution')} Nothing was generated.`);
-  }
-  ctx.body['resolution'] = resolution;
+/** One shape value on its way into the body. */
+interface ShapeValue {
+  key: keyof typeof SHAPE_FIELDS;
+  value: string;
+  fromConfig: boolean | undefined;
 }
 
 /**
- * Size: exact pixels (`size`, authoritative) OR aspect_ratio + resolution tier.
- * `size` and a mismatched `resolution`/`aspect_ratio` together are rejected with
- * a 400, so an exact size replaces both. Some providers enforce a MINIMUM pixel
- * budget (gpt-image rejected 256x256); the gateway retries without `size` on that.
+ * Send a shape value the model takes. One it does not: a configured default is dropped with a
+ * note (a stale config must not block every call), a caller's own is refused before billing.
  */
-function mapSize(ctx: BodyCtx, params: ImageGenParams, exactSize: boolean, sizeRejected: boolean): void {
-  if (exactSize) {
-    ctx.body['size'] = `${params.width}x${params.height}`;
-    if (params.resolution) ctx.warnings.push(`Resolution tier "${params.resolution}" was not sent: the exact size ${params.width}x${params.height} takes precedence.`);
+function mapShapeValue(ctx: BodyCtx, shape: ShapeValue): void {
+  const { key, value } = shape;
+  const listed = enumValues(ctx.caps, key);
+  if (supportsParam(ctx.caps, key) && (!listed || listed.includes(value))) {
+    ctx.body[key] = value;
     return;
   }
-  const aspectRatio = sizeRejected ? shapeOfRejectedSize(ctx, params) : params.aspectRatio;
-  if (aspectRatio) mapAspectRatio(ctx, aspectRatio);
-  if (params.resolution) mapResolution(ctx, params.resolution);
+  rejectShapeValue(ctx, shape);
 }
+
+function rejectShapeValue(ctx: BodyCtx, { key, value, fromConfig }: ShapeValue): void {
+  const field = SHAPE_FIELDS[key];
+  const listed = supportsParam(ctx.caps, key);
+  if (!fromConfig) {
+    const why = listed ? `${ctx.model}.${acceptedSuffix(ctx, key)}` : `${ctx.model}: it has no ${field.parameter}.`;
+    throw new Error(`${field.name} "${value}" is not supported by ${why} Nothing was generated.`);
+  }
+  const why = listed
+    ? `${ctx.model} does not list it.${acceptedSuffix(ctx, key)}`
+    : `${ctx.model} has no ${field.parameter}, so ${field.instead}.`;
+  ctx.warnings.push(`The configured default ${field.name.toLowerCase()} "${value}" was not sent: ${why}`);
+}
+
+interface PixelSize {
+  width: number;
+  height: number;
+}
+
+const requestedPixels = ({ width, height }: ImageGenParams): PixelSize | null =>
+  width != null && height != null ? { width, height } : null;
 
 /** Generic ratios to choose from when the model's own `aspect_ratio` enum is unknown. */
 const GENERIC_ASPECT_RATIOS = ['1:1', '2:3', '3:2', '3:4', '4:3', '4:5', '5:4', '9:16', '16:9', '21:9'];
 
+/** A size this little over a tier takes that tier rather than the next, dearer one. */
+const TIER_OVERSHOOT = 0.05;
+
+/** The caller's own tier if they gave one, else the smallest covering the area; never the configured default. */
+function tierFor(ctx: BodyCtx, params: ImageGenParams, { width, height }: PixelSize): string | null | undefined {
+  if (!supportsParam(ctx.caps, 'resolution')) return null;
+  if (params.resolution && !params.fromConfig?.resolution) return params.resolution;
+  const tiers = enumValues(ctx.caps, 'resolution');
+  return tiers ? pickGenerationResolution(tiers, Math.sqrt(width * height) * (1 - TIER_OVERSHOOT)) : null;
+}
+
 /**
- * After the provider refused our exact `size`, keep the SHAPE that was asked for: the
- * supported ratio nearest to width/height, not the configured default aspect (a rejected
- * 640×384 used to come back as a 1024² square although 16:9/3:2 was supported).
+ * The closest thing the model offers to a pixel size it will not take: the supported ratio
+ * nearest to width/height and the tier from {@link tierFor}, NOT the configured defaults
+ * (a rejected 1280×720 used to render, and bill, at the default 4K). With no record there is no
+ * tier list to choose from, so none is sent.
  */
-function shapeOfRejectedSize(ctx: BodyCtx, params: ImageGenParams): string | null | undefined {
-  if (params.width == null || params.height == null) return params.aspectRatio;
-  const nearest = nearestAspectRatio(params.width / params.height, enumValues(ctx.caps, 'aspect_ratio') ?? GENERIC_ASPECT_RATIOS);
-  if (!nearest) return params.aspectRatio;
-  if (nearest !== params.aspectRatio) ctx.warnings.push(`Rendered at aspect ratio ${nearest}, the supported shape nearest to the requested ${params.width}x${params.height}.`);
-  return nearest;
+function nearestShape(ctx: BodyCtx, params: ImageGenParams, pixels: PixelSize): Pick<ImageGenParams, 'aspectRatio' | 'resolution'> {
+  const { width, height } = pixels;
+  const aspectRatio = supportsParam(ctx.caps, 'aspect_ratio')
+    ? (nearestAspectRatio(width / height, enumValues(ctx.caps, 'aspect_ratio') ?? GENERIC_ASPECT_RATIOS) ?? params.aspectRatio)
+    : null;
+  const resolution = tierFor(ctx, params, pixels);
+  noteNearestShape(ctx, params, pixels, { aspectRatio, resolution });
+  return { aspectRatio, resolution };
+}
+
+/** Say what stands in for the refused size, with its list price where one is published. */
+function noteNearestShape(ctx: BodyCtx, params: ImageGenParams, { width, height }: PixelSize, shape: Pick<ImageGenParams, 'aspectRatio' | 'resolution'>): void {
+  const { aspectRatio, resolution } = shape;
+  const chosen = [aspectRatio ? `aspect ratio ${aspectRatio}` : null, resolution ? `resolution ${resolution}` : null].filter(Boolean);
+  if (chosen.length === 0) return;
+  const price = imagePriceLabel(ctx.caps?.pricing ?? [], { resolution, quality: params.quality ?? params.defaultQuality });
+  ctx.warnings.push(`Rendered with ${chosen.join(' and ')}, the closest the model offers to the requested ${width}x${height}${price ? ` (list price ${price})` : ''}.`);
+}
+
+/** Send `size`. It replaces aspect_ratio/resolution: sending them together is a 400. */
+function mapExactSize(ctx: BodyCtx, params: ImageGenParams, { width, height }: PixelSize): void {
+  ctx.body['size'] = `${width}x${height}`;
+  if (params.resolution) ctx.warnings.push(`Resolution tier "${params.resolution}" was not sent: the exact size ${width}x${height} takes precedence.`);
+}
+
+/**
+ * Size: exact pixels (`size`, authoritative) OR aspect_ratio + resolution tier. Some providers
+ * refuse `size` (FLUX 3.1 takes tiers only; gpt-image has a minimum pixel budget): the gateway
+ * then rebuilds with `sizeRejected`. Returns whether an exact size was sent.
+ */
+function mapSize(ctx: BodyCtx, params: ImageGenParams, sizeRejected: boolean): boolean {
+  const pixels = requestedPixels(params);
+  if (pixels && !hasSizeControl(ctx.caps)) {
+    throw new Error(`${ctx.model} cannot render to a requested size (it has no size or shape parameter), so ${pixels.width}x${pixels.height} cannot be honoured. Nothing was generated.`);
+  }
+  if (pixels && !sizeRejected) {
+    mapExactSize(ctx, params, pixels);
+    return true;
+  }
+  mapShape(ctx, params, pixels);
+  return false;
+}
+
+/** aspect_ratio + resolution: the ones asked for, or the nearest to a rejected pixel size. */
+function mapShape(ctx: BodyCtx, params: ImageGenParams, rejected: PixelSize | null): void {
+  const shape = rejected ? nearestShape(ctx, params, rejected) : params;
+  // A shape standing in for a rejected size is picked from the model's own lists.
+  const fromConfig = rejected ? {} : (params.fromConfig ?? {});
+  if (shape.aspectRatio) mapShapeValue(ctx, { key: 'aspect_ratio', value: shape.aspectRatio, fromConfig: fromConfig.aspectRatio });
+  if (shape.resolution) mapShapeValue(ctx, { key: 'resolution', value: shape.resolution, fromConfig: fromConfig.resolution });
 }
 
 function mapCount(ctx: BodyCtx, n: number): void {
@@ -225,6 +344,23 @@ function mapQuality(ctx: BodyCtx, quality: string): void {
     throw new Error(`Quality "${quality}" is not supported by ${ctx.model}.${acceptedSuffix(ctx, 'quality')} Nothing was generated.`);
   }
   ctx.body['quality'] = quality;
+}
+
+/** The configured default: sent where the model takes it (or nothing is known), else dropped with a note. */
+function mapDefaultQuality(ctx: BodyCtx, quality: string): void {
+  if (ctx.caps && !enumValues(ctx.caps, 'quality')?.includes(quality)) {
+    ctx.warnings.push(`The configured default quality "${quality}" was not sent: ${ctx.model} does not take it.`);
+    return;
+  }
+  ctx.body['quality'] = quality;
+}
+
+const PROTECTED_FIELDS = ['model', 'prompt', 'n', 'stream', 'input_references'];
+
+/** The caller's `quality` wins over the configured default. */
+function mapQualityChoice(ctx: BodyCtx, { quality, defaultQuality }: ImageGenParams): void {
+  if (quality) mapQuality(ctx, quality);
+  else if (defaultQuality) mapDefaultQuality(ctx, defaultQuality);
 }
 
 /** `transparent` was asked of a model that cannot do it natively; fail before billing. */
@@ -262,14 +398,20 @@ function mapBackground(ctx: BodyCtx, background: string): void {
   ctx.body['background'] = want;
 }
 
-function mapReferences(ctx: BodyCtx, references: NonNullable<ImageGenParams['references']>): void {
-  const d = ctx.caps?.params['input_references'];
-  if (ctx.caps && !d) {
+/** Refuse a reference count the model cannot take (or, for edit/style models, cannot do without). */
+function checkReferenceCount(ctx: BodyCtx, count: number): void {
+  const limits = referenceRange(ctx.caps);
+  if (limits === null && count > 0) {
     throw new Error(`${ctx.model} has no image input (\`input_references\`), so reference images cannot be used. Nothing was generated.`);
   }
-  if (d && d.type === 'range' && references.length > d.max) {
-    throw new Error(`${ctx.model} accepts at most ${d.max} reference image(s); ${references.length} were given. Nothing was generated.`);
-  }
+  if (!limits) return;
+  if (count > limits.max) throw new Error(`${ctx.model} accepts at most ${limits.max} reference image(s); ${count} were given. Nothing was generated.`);
+  if (count < limits.min) throw new Error(`${ctx.model} needs at least ${limits.min} reference image(s); ${count} were given. Nothing was generated.`);
+}
+
+function mapReferences(ctx: BodyCtx, references: NonNullable<ImageGenParams['references']>): void {
+  checkReferenceCount(ctx, references.length);
+  if (references.length === 0) return;
   ctx.body['input_references'] = references.map((r) => ({ type: 'image_url', image_url: { url: referenceToUrl(r) } }));
 }
 
@@ -287,15 +429,13 @@ export function buildOpenRouterImageBody(
 ): BuiltImageRequest {
   const ctx: BodyCtx = { model: params.model, caps, body: { model: params.model, prompt: params.prompt }, warnings: [] };
 
-  const exactSize = !opts.noExactSize && params.width != null && params.height != null;
-  mapSize(ctx, params, exactSize, opts.noExactSize === true);
+  const exactSize = mapSize(ctx, params, opts.noExactSize === true);
   if (params.n != null) mapCount(ctx, params.n);
-  if (params.quality) mapQuality(ctx, params.quality);
+  mapQualityChoice(ctx, params);
   if (params.background) mapBackground(ctx, params.background);
-  if (params.references && params.references.length > 0) mapReferences(ctx, params.references);
+  mapReferences(ctx, params.references ?? []);
 
-  // Caller escape hatch merges LAST so explicit values win.
-  if (params.extra) Object.assign(ctx.body, params.extra);
+  if (params.extra) mergeProviderOptions(ctx.body, params.extra, PROTECTED_FIELDS);
   return { body: ctx.body, warnings: ctx.warnings, exactSize };
 }
 

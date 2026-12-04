@@ -15,7 +15,7 @@ An MCP server that gives an AI agent everything it needs to produce and prepare 
 
 ## Capabilities
 
-- **Image generation**: one tool, four gateways. The tool's schema is built from the configured model, so an agent only sees options the model supports (quality tiers, resolutions, reference images, transparent backgrounds).
+- **Image generation**: one tool, four gateways. The tool's schema is built from the configured model, so an agent only sees options the model supports (quality tiers, resolutions, reference images, transparent backgrounds), and an argument the model cannot take is refused before anything is billed.
 - **Image to video and text to video**: the gateway's own models, run as background jobs so a slow render never trips a client timeout.
 - **Background removal**: runs locally with ONNX Runtime (BiRefNet, BRIA RMBG-2.0, IS-Net, BEN2, Finegrain box segmenter). No upload, no per-image cost.
 - **Animated GIFs**: assembled locally from ordered frames, with per-frame timing and an automatic palette size that balances quality against file size.

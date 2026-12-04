@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { runtime } from '../state/runtime.js';
-import type { Gateway, ReferenceMode } from '../gateways/types.js';
+import { lacksParameter, type Gateway, type ReferenceMode, type ReferenceSemantics } from '../gateways/types.js';
 import { OUTPUT_MODE_DESCRIPTION } from './helpers.js';
 
 type InputSchema = Record<string, z.ZodTypeAny>;
@@ -19,8 +19,11 @@ interface SchemaContext {
  * it. It is built at registration AND rebuilt after every successful `restart`, so a
  * reload that switches gateway/model never leaves the client validating against the old
  * model's enums. The model itself comes from config, not from the tool input.
+ *
+ * Strict: an argument the model does not take is refused. Stripping it would run (and bill) a
+ * generation the caller did not ask for.
  */
-export function buildGenerateImageSchema(): z.ZodObject<InputSchema> {
+export function buildGenerateImageSchema(): z.ZodObject<InputSchema, z.core.$strict> {
   const ctx: SchemaContext = {
     gw: runtime.gateway,
     gatewayId: runtime.config.gateway,
@@ -42,12 +45,20 @@ export function buildGenerateImageSchema(): z.ZodObject<InputSchema> {
   addConstraintFields(inputSchema, ctx);
   addIcoSquaringFields(inputSchema);
   addToolOptionFields(inputSchema);
-  return z.object(inputSchema);
+  return z.strictObject(inputSchema, { error: (issue) => (issue.code === 'unrecognized_keys' ? unknownArguments(ctx.model, issue.keys) : undefined) });
 }
 
-/** Aspect ratio: only when the model exposes it as a parameter. */
+const unknownArguments = (model: string, keys: string[]): string =>
+  `The configured model (${model}) does not take: ${keys.join(', ')}. Leave ${keys.length > 1 ? 'them' : 'it'} out (health_status shows what the model accepts). Nothing was generated.`;
+
+/** Aspect ratio: the model's own values. A model with none keeps the field, so passing it is refused. */
 function addAspectRatioField(inputSchema: InputSchema, { gw, model }: SchemaContext): void {
   const ratios = gw.imageAspectRatios?.(model);
+  if (lacksParameter(ratios)) {
+    // An undeclared argument would be stripped, and the call billed without it.
+    inputSchema['aspect_ratio'] = z.string().optional().describe(`NOT supported by the configured model (${model}): a call with it is refused before generation.`);
+    return;
+  }
   if (ratios && ratios.values.length > 0) {
     inputSchema['aspect_ratio'] = z
       .enum(ratios.values as [string, ...string[]])
@@ -62,15 +73,23 @@ function addAspectRatioField(inputSchema: InputSchema, { gw, model }: SchemaCont
  * accept pixel sizes (fal object `image_size`) use it directly; others map to a tier.
  */
 function addSizeFields(inputSchema: InputSchema, { gw, model }: SchemaContext): void {
+  const fixedSize = gw.imageSizeControl?.(model) === false;
   inputSchema['width'] = z
     .number().int().min(1)
     .optional()
-    .describe('Target width in pixels. For `output_format:"ico"` this is the square icon dimension (must be an allowed ICO size, default 256). For other formats, height is computed from `aspect_ratio` unless `height` is given.');
+    .describe(
+      'Target width in pixels. For `output_format:"ico"` this is the square icon dimension (must be an allowed ICO size, default 256). For other formats, height is computed from `aspect_ratio` unless `height` is given.' +
+        (fixedSize ? ` NOT supported by the configured model (${model}), which renders at one fixed size: a call with width, height or ico is refused.` : ''),
+    );
   inputSchema['height'] = z
     .number().int().min(1)
     .optional()
     .describe('Target height in pixels. When omitted, computed from `width` × `aspect_ratio` (default 1:1 → square). Implies the model should render at exactly width×height where it supports pixel sizes.');
-  // The legacy model-resolution tier/token (OpenRouter/Eden), only when the gateway advertises one.
+  addTierField(inputSchema, gw, model);
+}
+
+/** The legacy model-resolution tier/token (OpenRouter/Eden), only when the gateway advertises one. */
+function addTierField(inputSchema: InputSchema, gw: Gateway, model: string): void {
   const resolutions = gw.imageResolutions?.(model);
   // `{values:[], source:'api'}` = the API positively says this model has NO resolution
   // parameter (e.g. gpt-image-2.5 renders at its native full size): offer nothing.
@@ -79,10 +98,25 @@ function addSizeFields(inputSchema: InputSchema, { gw, model }: SchemaContext): 
     inputSchema['image_size'] = z
       .enum(resolutions.values as [string, ...string[]])
       .optional()
-      .describe('Output tier (OpenRouter/Eden): larger values give more detail but are slower and cost more. Prefer `width`/`height` for exact pixel sizes.');
+      .describe(
+        'Output tier (OpenRouter/Eden): larger values give more detail but are slower and cost more. Prefer `width`/`height` for exact pixel sizes.' +
+          describePrices(gw, model, resolutions.values, 'resolution'),
+      );
   } else if (gw.capabilities.imageResolutionParam && !modelHasNoResolutionTier) {
     inputSchema['image_size'] = z.string().optional().describe('Output size, e.g. "1024x1024". Prefer `width`/`height` for exact pixel sizes.');
   }
+}
+
+/** " List price: 1K $0.0075/image, …" for each choice; empty when the gateway publishes no price. */
+function describePrices(gw: Gateway, model: string, values: string[], key: 'resolution' | 'quality'): string {
+  const priced = values.flatMap((value) => {
+    const label = gw.imagePriceLabel?.(model, { [key]: value });
+    return label ? [{ value, label }] : [];
+  });
+  if (priced.length === 0) return '';
+  // One price for every choice (per-token and flat-rate models) is said once.
+  if (new Set(priced.map((p) => p.label)).size === 1) return ` List price: ${priced[0]!.label}.`;
+  return ` List price: ${priced.map((p) => `${p.value} ${p.label}`).join(', ')}.`;
 }
 
 /**
@@ -91,13 +125,19 @@ function addSizeFields(inputSchema: InputSchema, { gw, model }: SchemaContext): 
  */
 function addQualityField(inputSchema: InputSchema, { gw, model }: SchemaContext): void {
   const qualities = gw.imageQualityLevels?.(model);
+  if (qualities === null) {
+    // Record not loaded: keep the argument (stripping it would bill the default level); validated at call time.
+    inputSchema['quality'] = z.string().optional().describe(`Rendering quality level, if ${model} has them (its capabilities are not loaded yet; validated at call time).`);
+    return;
+  }
   if (qualities && qualities.values.length > 0) {
     inputSchema['quality'] = z
       .enum(qualities.values as [string, ...string[]])
       .optional()
       .describe(
-        `Rendering quality/effort for ${model}: ${qualities.values.join(' < ')}. Higher levels are slower and cost more (billed per output token); ` +
-          'omit to use the provider default ("auto" where offered).',
+        `Rendering quality/effort for ${model}: ${qualities.values.join(' < ')}. Higher levels are slower and cost more; ` +
+          'omit to use the configured or provider default.' +
+          describePrices(gw, model, qualities.values, 'quality'),
       );
   }
 }
@@ -152,36 +192,49 @@ function addOutputFormatField(inputSchema: InputSchema, { tinifyEnabled }: Schem
 function addReferenceFields(inputSchema: InputSchema, { gw, model }: SchemaContext): void {
   if (!gw.capabilities.imageReferenceImages) return;
   const semantics = gw.referenceSemantics?.(model) ?? null;
+  // Kept in the schema even when the model takes none: an undeclared argument would be
+  // stripped, and the call would then generate (and bill) without the reference.
+  const unsupported = !semantics && !!gw.referenceSemantics;
   inputSchema['reference_images'] = z
     .array(z.string().min(1))
     .optional()
+    .describe(unsupported ? `NOT supported by the configured model (${model}): a call with references is refused before generation.` : describeReferences(model, semantics));
+  if (semantics) inputSchema['reference_mode'] = referenceModeField(semantics);
+}
+
+function describeReferences(model: string, semantics: ReferenceSemantics | null): string {
+  const required = semantics?.min ? `REQUIRED by this model (at least ${semantics.min}). ` : '';
+  return (
+    required +
+    'One or more reference images for the model to edit or condition on (e.g. refine an existing picture). ' +
+    'Each entry is a local file path, an http(s) URL, a data: URL, or raw base64. Remote URLs are downloaded and ' +
+    'all inputs are verified before generation: if any reference cannot be fetched/read or is not a valid image ' +
+    '(png, jpg, webp, gif, avif, …), the call fails without generating. ' +
+    (semantics
+      ? `The configured model (${model}) conditions on references as **${semantics.native}** via \`${semantics.field}\`` +
+        `${semantics.note ? `: ${semantics.note}` : '.'}`
+      : 'Supported by the configured model.')
+  );
+}
+
+/**
+ * Both modes are accepted by the SCHEMA on purpose: an unsupported mode is refused by the
+ * handler with an error that names what this model does provide and which model can do what
+ * you asked. That is far more useful than a raw enum-validation dump, and still before
+ * anything is generated.
+ */
+function referenceModeField(semantics: ReferenceSemantics): z.ZodTypeAny {
+  const steered = semantics.steered && semantics.steered.length > 0 ? `, and "${semantics.steered.join('", "')}" via prompt steering` : '';
+  return z
+    .enum(['subject', 'style'] as [ReferenceMode, ...ReferenceMode[]])
+    .optional()
     .describe(
-      'One or more reference images for the model to edit or condition on (e.g. refine an existing picture). ' +
-        'Each entry is a local file path, an http(s) URL, a data: URL, or raw base64. Remote URLs are downloaded and ' +
-        'all inputs are verified before generation: if any reference cannot be fetched/read or is not a valid image ' +
-        '(png, jpg, webp, gif, avif, …), the call fails without generating. ' +
-        (semantics
-          ? `The configured model (${model}) conditions on references as **${semantics.native}** via \`${semantics.field}\`` +
-            `${semantics.note ? `: ${semantics.note}` : '.'}`
-          : 'Supported by the configured model.'),
+      'What the reference images are FOR. "subject" = condition on their object design/geometry (the generated ' +
+        'image reproduces the referenced object, rendered in the medium your prompt asks for); "style" = adopt ' +
+        'their look/medium/palette only, not their subject. Conflating the two is why a photo reference turns a ' +
+        `"clean 3D icon" request into a photograph. The configured model provides "${semantics.native}" natively` +
+        `${steered}; requesting anything else fails before generation. Default: ${semantics.native}.`,
     );
-  if (semantics) {
-    // Both modes are accepted by the SCHEMA on purpose: an unsupported mode is
-    // refused by the handler with an error that names what this model does
-    // provide and which model can do what you asked. That is far more useful than a
-    // raw enum-validation dump, and still before anything is generated.
-    inputSchema['reference_mode'] = z
-      .enum(['subject', 'style'] as [ReferenceMode, ...ReferenceMode[]])
-      .optional()
-      .describe(
-        'What the reference images are FOR. "subject" = condition on their object design/geometry (the generated ' +
-          'image reproduces the referenced object, rendered in the medium your prompt asks for); "style" = adopt ' +
-          'their look/medium/palette only, not their subject. Conflating the two is why a photo reference turns a ' +
-          `"clean 3D icon" request into a photograph. The configured model provides "${semantics.native}" natively` +
-          `${semantics.steered && semantics.steered.length > 0 ? `, and "${semantics.steered.join('", "')}" via prompt steering` : ''}` +
-          `; requesting anything else fails before generation. Default: ${semantics.native}.`,
-      );
-  }
 }
 
 /** How the `background` parameter's description states what the configured model accepts natively. */

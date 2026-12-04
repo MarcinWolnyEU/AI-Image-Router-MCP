@@ -3,7 +3,7 @@ import type { McpServer } from "@modelcontextprotocol/server";
 import { runtime } from '../state/runtime.js';
 import { GATEWAY_LABELS } from '../config/schema.js';
 import { BG_MODELS, plannedProviders, requiredFreeMB, type BgExecutionProvider, type BgModelKey, type EpUsage } from '../bgremoval/models.js';
-import type { OptionList } from '../gateways/types.js';
+import { lacksParameter, type OptionList } from '../gateways/types.js';
 import { memInfo, gpuInfo, type GpuInfo } from '../util/sysinfo.js';
 import { textResult, type ToolResult } from './helpers.js';
 
@@ -51,11 +51,37 @@ function memorySnapshot(gpu: GpuInfo | null): Record<string, unknown> {
   return out;
 }
 
+/** The configured defaults that actually apply: one the model has no parameter (or level) for is null. */
+function effectiveDefaults(cfg: AppConfig): { aspectRatio: string | null; resolution: string | null; quality: string | null } {
+  const gw = runtime.gateway;
+  const model = cfg.image.model ?? '';
+  const { defaultAspectRatio, defaultResolution, defaultQuality } = cfg.image;
+  return {
+    aspectRatio: applicable(defaultAspectRatio, gw.imageAspectRatios?.(model)),
+    resolution: applicable(defaultResolution, gw.imageResolutions?.(model)),
+    quality: applicable(defaultQuality, gw.imageQualityLevels?.(model)),
+  };
+}
+
+/** The value, unless the API's own list says the model does not take it. */
+function applicable(value: string | null, list: OptionList | null | undefined): string | null {
+  return value && list?.source === 'api' && !list.values.includes(value) ? null : value;
+}
+
+/** List price of one render with the defaults that apply, where the gateway publishes it. */
+function defaultListPrice(cfg: AppConfig): string | null {
+  const { resolution, quality } = effectiveDefaults(cfg);
+  return runtime.gateway.imagePriceLabel?.(cfg.image.model ?? '', { resolution, quality }) ?? null;
+}
+
 function imageToolSnapshot(cfg: AppConfig): Record<string, unknown> {
+  const defaults = effectiveDefaults(cfg);
   return {
     model: cfg.image.model,
-    defaultAspectRatio: cfg.image.defaultAspectRatio,
-    defaultResolution: cfg.image.defaultResolution,
+    defaultAspectRatio: defaults.aspectRatio,
+    defaultResolution: defaults.resolution,
+    defaultQuality: defaults.quality,
+    listPrice: defaultListPrice(cfg),
     // What reference images MEAN for this model (subject conditioning vs style
     // transfer); the caller needs this BEFORE generating, not after.
     referenceSemantics: runtime.gateway.referenceSemantics?.(cfg.image.model ?? '') ?? null,
@@ -133,6 +159,11 @@ const optionValues = (o: OptionList | null): { values: string[]; source: string 
 const RESOLUTION_NOT_SENT =
   'none — the model has no resolution parameter (renders at its native full size; a configured default tier is not sent)';
 
+/** Aspect ratios, or a note when the API says the model has no such parameter. */
+function aspectRatiosSnapshot(ratios: OptionList | null): Record<string, unknown> | string | null {
+  return lacksParameter(ratios) ? 'none — the model has no aspect-ratio parameter (it chooses the shape)' : optionValues(ratios);
+}
+
 /** Resolution tiers, or a note when the API says the model has no resolution parameter. */
 function resolutionTiersSnapshot(res: OptionList | null): Record<string, unknown> | string | null {
   if (!res) return null;
@@ -146,14 +177,19 @@ function backgroundModesSnapshot(bg: OptionList | null): Record<string, unknown>
   return { values: bg.values, transparent: bg.values.includes('transparent'), source: bg.source };
 }
 
+/** Quality levels, or a note when the API says the model has none. */
+function qualitySnapshot(quality: OptionList | null): Record<string, unknown> | string | null {
+  return lacksParameter(quality) ? 'none — the model has no quality parameter' : optionValues(quality);
+}
+
 /** The configured image model's advertised options (aspect ratios, resolution tiers, quality, background). */
 function imageOptionsSnapshot(): Record<string, unknown> {
   const model = runtime.config.image.model ?? '';
   const gw = runtime.gateway;
   return {
-    aspectRatios: optionValues(gw.imageAspectRatios?.(model) ?? null),
+    aspectRatios: aspectRatiosSnapshot(gw.imageAspectRatios?.(model) ?? null),
     resolutionTiers: resolutionTiersSnapshot(gw.imageResolutions?.(model) ?? null),
-    quality: optionValues(gw.imageQualityLevels?.(model) ?? null),
+    quality: qualitySnapshot(gw.imageQualityLevels?.(model) ?? null),
     background: backgroundModesSnapshot(gw.imageBackgroundModes?.(model) ?? null),
   };
 }
@@ -172,9 +208,11 @@ const gb = (mb: number): string => (mb / 1024).toFixed(1);
 function imageLines(cfg: AppConfig): string[] {
   const refSem = runtime.gateway.referenceSemantics?.(cfg.image.model ?? '') ?? null;
   const opt = imageOptionsSnapshot();
+  const price = defaultListPrice(cfg);
   return [
     `Image model: ${cfg.image.model ?? '(none configured)'}`,
-    `Reference images: ${refSem ? `${refSem.native} conditioning via ${refSem.field} (modes: ${refSem.supported.join(', ')})` : 'not supported by this model'}`,
+    `Reference images: ${refSem ? `${refSem.native} conditioning via ${refSem.field} (modes: ${refSem.supported.join(', ')})${refSem.min ? `; at least ${refSem.min} required` : ''}` : 'not supported by this model'}`,
+    ...(price ? [`List price with the configured defaults: ${price}`] : []),
     `Image options: aspect ratios ${formatOption(opt['aspectRatios'])} · resolution tiers ${formatOption(opt['resolutionTiers'])} · quality ${formatOption(opt['quality'])} · background ${formatOption(opt['background'])}`,
   ];
 }

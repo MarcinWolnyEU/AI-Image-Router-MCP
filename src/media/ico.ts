@@ -408,33 +408,5 @@ export async function icoSizeOfSquare(bytes: Buffer): Promise<number> {
   return w;
 }
 
-/** Parse a model resolution option value ('1K', '512x512', '1024') to a pixel count (null if unknown). */
-export function resolutionPixels(value: string): number | null {
-  const v = value.toLowerCase();
-  if (/^\d+x\d+$/.test(v)) return Number(v.split('x')[0]);
-  const k = /^(\d+)k$/.exec(v);
-  if (k) return Number(k[1]) * 1024;
-  if (/^\d+$/.test(v)) return Number(v);
-  return null;
-}
-
-/**
- * Choose a model resolution string whose pixel size is the smallest that is still
- * ≥ `targetPx` (so we always downscale, never upscale: the "closest allowed size
- * above it" rule). Falls back to the largest parseable size, then null (model
- * default) if nothing parses. `@fiahfy`/gateway resolution strings are per-model.
- */
-export function pickGenerationResolution(values: string[], targetPx: number): string | null {
-  const parsed = values.flatMap((value) => {
-    const px = resolutionPixels(value);
-    return px == null ? [] : [{ value, px }];
-  });
-  // Strict comparisons: on a tie the earlier option wins.
-  const smallestAbove = firstBest(parsed.filter((o) => o.px >= targetPx), (a, b) => a.px < b.px);
-  return (smallestAbove ?? firstBest(parsed, (a, b) => a.px > b.px))?.value ?? null;
-}
-
-/** The first item no later item beats (`better(candidate, current)` must be strict). */
-function firstBest<T>(items: T[], better: (candidate: T, current: T) => boolean): T | undefined {
-  return items.reduce<T | undefined>((current, candidate) => (current === undefined || better(candidate, current) ? candidate : current), undefined);
-}
+// Tier parsing lives with the other size helpers; re-exported for the ICO callers.
+export { pickGenerationResolution, resolutionPixels } from '../util/aspect.js';
